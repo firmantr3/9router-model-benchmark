@@ -261,16 +261,40 @@ def test_model(model_name, prompt, lookup):
             if not line:
                 continue
 
-            line_str = line.decode('utf-8')
+            line_str = line.decode('utf-8').strip()
+            if not line_str:
+                continue
+
+            # Check for non-SSE JSON response that might contain error
+            if not line_str.startswith('data: '):
+                try:
+                    data = json.loads(line_str)
+                    if isinstance(data, dict) and 'error' in data:
+                        err_detail = data['error']
+                        err_msg = err_detail.get('message') if isinstance(err_detail, dict) else str(err_detail)
+                        response.close()
+                        return build_result(model_name, False, {
+                            "error": f"API Error: {err_msg}"
+                        })
+                except json.JSONDecodeError:
+                    pass
+
             if line_str.startswith('data: '):
-                data_str = line_str[6:]
+                data_str = line_str[6:].strip()
                 if data_str == '[DONE]':
                     break
 
                 try:
                     data = json.loads(data_str)
+                    if isinstance(data, dict) and 'error' in data:
+                        err_detail = data['error']
+                        err_msg = err_detail.get('message') if isinstance(err_detail, dict) else str(err_detail)
+                        response.close()
+                        return build_result(model_name, False, {
+                            "error": f"API Error: {err_msg}"
+                        })
 
-                    if 'choices' in data and len(data['choices']) > 0:
+                    if isinstance(data, dict) and 'choices' in data and len(data['choices']) > 0:
                         delta = data['choices'][0].get('delta') or {}
                         content = delta.get('content') or delta.get('text')
                         if content is not None and content != '':
@@ -284,6 +308,11 @@ def test_model(model_name, prompt, lookup):
         response.close()
         end_time = time.perf_counter()
         total_latency = end_time - start_time
+
+        if not response_text.strip():
+            return build_result(model_name, False, {
+                "error": "Empty response received"
+            })
 
         return build_result(model_name, True, {
             "ttft": ttft,
@@ -360,6 +389,9 @@ def main():
 
     success_results = [r for r in results if r['success']]
     failed_results = [r for r in results if not r['success']]
+    
+    success_reasoning = [r for r in success_results if r.get('reasoning') is True]
+    success_non_reasoning = [r for r in success_results if r.get('reasoning') is not True]
 
     with open(report_file, 'w') as f:
         json.dump({
@@ -367,7 +399,11 @@ def main():
             "api_base_url": API_BASE_URL,
             "prompt": TEST_PROMPT,
             "results": results,
-            "success": success_results,
+            "success": {
+                "reasoning": success_reasoning,
+                "non_reasoning": success_non_reasoning,
+                "non-reasoning": success_non_reasoning
+            },
             "failed": failed_results,
             "successful_models": [r['model'] for r in success_results],
             "failed_models": [r['model'] for r in failed_results],
