@@ -401,8 +401,7 @@ def main():
             "results": results,
             "success": {
                 "reasoning": success_reasoning,
-                "non_reasoning": success_non_reasoning,
-                "non-reasoning": success_non_reasoning
+                "non_reasoning": success_non_reasoning
             },
             "failed": failed_results,
             "successful_models": [r['model'] for r in success_results],
