@@ -16,6 +16,8 @@ from pathlib import Path
 from dotenv import load_dotenv
 from tool_scoring import (Q6_PROMPT, Q7_PROMPT, Q8_PROMPT,
                           score_tool_read, score_tool_edit, score_tool_sequence)
+from agent_task import (AGENT_PROMPT, AGENT_TURN_LIMIT, new_vfs,
+                        handle_model_message, score_agent_transcript)
 
 
 MODELS_API_URL = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
@@ -635,6 +637,32 @@ def _stream_turn(model_name, messages):
         return {"error": str(e)}
 
 
+def run_agent_loop(model_name, messages):
+    """Q9 interactive agentic session: the model drives list/read/edit/test tool calls
+    against a sandboxed in-memory repo, each tool result fed back as the next user turn.
+    A turn error (timeout/429) ends the session without failing the model — the
+    transcript so far still gets scored. Returns (turns, error)."""
+    vfs, events, turns = new_vfs(), [], []
+    prompt, error = AGENT_PROMPT, None
+    for turn_no in range(1, AGENT_TURN_LIMIT + 1):
+        print(f"\n  Q9 turn {turn_no}/{AGENT_TURN_LIMIT}: waiting (timeout {TEST_TIMEOUT}s)...",
+              end=" ", flush=True)
+        messages.append({"role": "user", "content": prompt})
+        turn = _stream_turn(model_name, messages)
+        if "error" in turn:
+            error = turn["error"]
+            print(f"✗ {error} (agent session ended)")
+            break
+        messages.append({"role": "assistant", "content": turn["response"]})
+        result, finished, label = handle_model_message(vfs, turn["response"], events)
+        print(f"✓ {label} ({turn['latency']:.2f}s)")
+        turns.append({"question": 9, "agent": True, "prompt": prompt, **turn})
+        if finished:
+            break
+        prompt = result
+    return turns, error
+
+
 def test_model(model_name, prompts, lookup):
     """Runs each prompt as a separate call in one growing conversation, simulating
     an agent that gets asked follow-up questions rather than one big single-shot prompt."""
@@ -674,18 +702,28 @@ def test_model(model_name, prompts, lookup):
         messages.append({"role": "assistant", "content": turn["response"]})
         turns.append({"question": i, "prompt": question, **turn})
 
-    combined_response = "\n\n".join(f"Q{t['question']}: {t['response']}" for t in turns)
-    return build_result(True, {
+    agent_error = None
+    if USING_DEFAULT_PROMPTS:
+        agent_turns, agent_error = run_agent_loop(model_name, messages)
+        turns.extend(agent_turns)
+
+    # Q9 agent turns are scored mechanically by replay and kept out of the judge's view.
+    combined_response = "\n\n".join(f"Q{t['question']}: {t['response']}" for t in turns
+                                    if not t.get("agent"))
+    extra = {
         "ttft": turns[0]["ttft"],
         "total_latency": sum(t["latency"] for t in turns),
         "tokens": sum(t["tokens"] for t in turns),
         "response": combined_response,
         "responses": turns,
-    })
+    }
+    if agent_error:
+        extra["agent_error"] = agent_error
+    return build_result(True, extra)
 
 
 def apply_det_scores(success_results):
-    """(Re)compute the deterministic Q2/Q4/Q5/Q6-Q8 scores from stored responses in place."""
+    """(Re)compute the deterministic Q2/Q4/Q5/Q6-Q9 scores from stored responses in place."""
     for r in success_results:
         turns = r.get("responses", [])
         if len(turns) >= 4:
@@ -699,6 +737,9 @@ def apply_det_scores(success_results):
             r["det_tool_edit"] = score_tool_edit(turns[6]["response"])
         if len(turns) >= 8:
             r["det_tool_sequence"] = score_tool_sequence(turns[7]["response"])
+        agent_msgs = [t["response"] for t in turns if t.get("agent")]
+        if agent_msgs:  # absent on pre-Q9 reports; replaying the transcript rebuilds the score
+            r["det_agent"] = score_agent_transcript(agent_msgs)
 
 
 def _extract_json_array(text):
@@ -839,9 +880,10 @@ def judge_results(prompt, success_results):
         tool_read = r.get("det_tool_read")
         tool_edit = r.get("det_tool_edit")
         tool_seq = r.get("det_tool_sequence")
+        agent = r.get("det_agent")
         axes = [v for v in (s.get("planning_score"), correctness,
                             s.get("hallucination_score"), instruction, json_score,
-                            tool_read, tool_edit, tool_seq)
+                            tool_read, tool_edit, tool_seq, agent)
                 if isinstance(v, (int, float))]
         quality = round(sum(axes) / len(axes), 2) if axes else None
         speed = 10.0 if hi == lo else round(10 * (hi - r["total_latency"]) / (hi - lo), 2)
@@ -857,6 +899,7 @@ def judge_results(prompt, success_results):
             "tool_read_score": tool_read,
             "tool_edit_score": tool_edit,
             "tool_sequence_score": tool_seq,
+            "agent_score": agent,
             "overall_score": quality,
             "speed_score": speed,
             "final_score": round(0.7 * quality + 0.3 * speed, 2) if quality is not None else None,
@@ -958,11 +1001,11 @@ def record_test_result(history, model, result):
 def print_ai_table(ai_ranked_results):
     if not ai_ranked_results:
         return
-    print(f"\n{'='*142}")
+    print(f"\n{'='*148}")
     print(f"FINAL RANKING (judge: {API_MODEL} | final = 0.7*quality + 0.3*speed)")
-    print(f"{'='*142}")
-    print(f"{'Rank':<4} {'Model':<40} {'Plan':<5} {'Code':<5} {'Halluc':<7} {'Instr':<6} {'JSON':<5} {'TRead':<6} {'TEdit':<6} {'TSeq':<5} {'Qual':<6} {'Speed':<6} {'Final':<6} {'Verdict'}")
-    print(f"{'-'*142}")
+    print(f"{'='*148}")
+    print(f"{'Rank':<4} {'Model':<40} {'Plan':<5} {'Code':<5} {'Halluc':<7} {'Instr':<6} {'JSON':<5} {'TRead':<6} {'TEdit':<6} {'TSeq':<5} {'Agent':<6} {'Qual':<6} {'Speed':<6} {'Final':<6} {'Verdict'}")
+    print(f"{'-'*148}")
     for i, r in enumerate(ai_ranked_results, 1):
         def fmt(v):
             return str(v) if v is not None else '?'
@@ -970,9 +1013,10 @@ def print_ai_table(ai_ranked_results):
               f"{fmt(r['hallucination_score']):<7} {fmt(r['instruction_score']):<6} "
               f"{fmt(r.get('json_score')):<5} "
               f"{fmt(r.get('tool_read_score')):<6} {fmt(r.get('tool_edit_score')):<6} {fmt(r.get('tool_sequence_score')):<5} "
+              f"{fmt(r.get('agent_score')):<6} "
               f"{fmt(r['overall_score']):<6} {fmt(r['speed_score']):<6} {fmt(r['final_score']):<6} "
               f"{r.get('verdict') or ''}")
-    print(f"{'='*142}")
+    print(f"{'='*148}")
 
     print("\nBest per use case:")
     for label, key in [("coding", "correctness_score"), ("planning", "planning_score"),
@@ -980,7 +1024,8 @@ def print_ai_table(ai_ranked_results):
                        ("instruction-following", "instruction_score"),
                        ("structured output", "json_score"),
                        ("tool read", "tool_read_score"), ("tool edit", "tool_edit_score"),
-                       ("tool sequence", "tool_sequence_score"), ("speed", "speed_score")]:
+                       ("tool sequence", "tool_sequence_score"),
+                       ("agentic session", "agent_score"), ("speed", "speed_score")]:
         scored = [r for r in ai_ranked_results if isinstance(r.get(key), (int, float))]
         if scored:
             best = max(scored, key=lambda r: (r[key], r.get("final_score") or -1))
@@ -1019,6 +1064,7 @@ def record_judge_ranking(history, ranked_results, run_id=None):
             "tool_read": r.get("tool_read_score"),
             "tool_edit": r.get("tool_edit_score"),
             "tool_sequence": r.get("tool_sequence_score"),
+            "agent": r.get("agent_score"),
             "quality": r.get("overall_score"),
             "speed": r.get("speed_score"),
             "final": r.get("final_score"),
@@ -1068,7 +1114,10 @@ def main():
                   f"{len(models)} new models remaining\n")
 
     print(f"Testing {len(models)} models against {API_BASE_URL}")
-    print(f"Prompt: {len(TEST_PROMPTS)} questions, asked as separate turns in one conversation per model\n")
+    agent_note = (f" + interactive Q9 agent session (up to {AGENT_TURN_LIMIT} tool turns)"
+                  if USING_DEFAULT_PROMPTS else "")
+    print(f"Prompt: {len(TEST_PROMPTS)} questions, asked as separate turns in one conversation "
+          f"per model{agent_note}\n")
 
     results = []
 

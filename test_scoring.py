@@ -2,6 +2,7 @@
 import json
 from main import score_instruction, score_code, score_json, Q4_EXPECTED, Q5_EXPECTED
 from tool_scoring import score_tool_read, score_tool_edit, score_tool_sequence
+from agent_task import score_agent_transcript
 
 # --- Q4: instruction following (word-order reversal + per-word letter reversal) ---
 assert score_instruction(Q4_EXPECTED) == 10.0
@@ -140,5 +141,66 @@ TOOL_SEQ_WRONG_ORDER = (
 )
 wrong_order_score = score_tool_sequence(TOOL_SEQ_WRONG_ORDER)
 assert 0 < wrong_order_score < 10, f"wrong order scored {wrong_order_score}"
+
+# --- Q9: interactive agentic session (scored by replaying the transcript) ---
+def _call(**kw):
+    return json.dumps(kw)
+
+_FIX_MONEY = {"path": "app/money.py",
+              "old_content": "return int(amount * 100) / 100.0",
+              "new_content": "return round(amount * 100) / 100.0"}
+_FIX_PRICING = {"path": "app/pricing.py",
+                "old_content": "return subtotal - discount_pct",
+                "new_content": "return subtotal * (1 - discount_pct / 100.0)"}
+
+AGENT_PERFECT = [
+    _call(tool="list_files", args={}),
+    _call(tool="read_file", args={"path": "app/main.py"}),
+    _call(tool="read_file", args={"path": "app/pricing.py"}),
+    _call(tool="read_file", args={"path": "app/money.py"}),
+    _call(tool="edit_file", args=_FIX_MONEY),
+    _call(tool="edit_file", args=_FIX_PRICING),
+    _call(tool="run_tests", args={}),
+    _call(tool="done", args={"summary": "truncated cents + discount subtracted as absolute"}),
+]
+assert score_agent_transcript(AGENT_PERFECT) == 10.0
+
+# Correct fixes but never read the files first — loses the read-before-edit point
+AGENT_BLIND = [
+    _call(tool="edit_file", args=_FIX_MONEY),
+    _call(tool="edit_file", args=_FIX_PRICING),
+    _call(tool="run_tests", args={}),
+    _call(tool="done", args={"summary": "fixed"}),
+]
+assert score_agent_transcript(AGENT_BLIND) == 9.0
+
+# Edits only the unused legacy decoy and never verifies: protocol-competent but ineffective
+AGENT_DECOY = [
+    _call(tool="list_files", args={}),
+    _call(tool="read_file", args={"path": "app/legacy_money.py"}),
+    _call(tool="edit_file", args={"path": "app/legacy_money.py",
+                                  "old_content": "return int(amount * 100) / 100.0",
+                                  "new_content": "return round(amount * 100) / 100.0"}),
+    _call(tool="done", args={"summary": "fixed rounding"}),
+]
+assert score_agent_transcript(AGENT_DECOY) == 4.0
+
+assert score_agent_transcript(["The bug is probably in the rounding helper."]) == 0.0
+assert score_agent_transcript([]) == 0.0
+
+# Pastes read_file's line-number prefixes into old_content (no match), then recovers —
+# one failed edit stays within the hygiene budget, so recovery isn't punished twice
+AGENT_RECOVERY = [
+    _call(tool="read_file", args={"path": "app/money.py"}),
+    _call(tool="edit_file", args={"path": "app/money.py",
+                                  "old_content": "   3|     return int(amount * 100) / 100.0",
+                                  "new_content": "    return round(amount * 100) / 100.0"}),
+    _call(tool="edit_file", args=_FIX_MONEY),
+    _call(tool="read_file", args={"path": "app/pricing.py"}),
+    _call(tool="edit_file", args=_FIX_PRICING),
+    _call(tool="run_tests", args={}),
+    _call(tool="done", args={"summary": "truncation + absolute discount"}),
+]
+assert score_agent_transcript(AGENT_RECOVERY) == 10.0
 
 print("ok")

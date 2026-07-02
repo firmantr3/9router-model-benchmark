@@ -3,9 +3,10 @@
 
     python judge.py reports/benchmark_YYYYMMDD_HHMMSS.json
 
-Reuses the saved responses and deterministic Q2/Q4/Q5/Q6-Q8 scores from the report, so
-only the judge model is called. Overwrites ai_ranked_results in the report file
-and updates all-time history.
+Reuses the saved responses and deterministic Q2/Q4/Q5/Q6-Q9 scores from the report
+(the Q9 agent transcript is replayed against a pristine sandbox repo), so only the
+judge model is called. Overwrites ai_ranked_results in the report file and updates
+all-time history.
 """
 import sys
 import json

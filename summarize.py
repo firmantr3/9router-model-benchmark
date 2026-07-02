@@ -19,10 +19,10 @@ import main as m
 API_SUMMARY_MODEL = os.getenv('API_SUMMARY_MODEL', 'oc/mimo-v2.5-free')
 
 AXES = ["planning", "correctness", "hallucination", "instruction", "json",
-        "tool_read", "tool_edit", "tool_sequence", "quality", "speed", "final"]
+        "tool_read", "tool_edit", "tool_sequence", "agent", "quality", "speed", "final"]
 
 QUALITY_AXES = ["planning", "correctness", "hallucination", "instruction", "json",
-                "tool_read", "tool_edit", "tool_sequence"]
+                "tool_read", "tool_edit", "tool_sequence", "agent"]
 
 
 def aggregate(history):
@@ -40,7 +40,7 @@ def aggregate(history):
             vals = [r[a] for r in runs if isinstance(r.get(a), (int, float))]
             row[a] = round(sum(vals) / len(vals), 2) if vals else None
 
-        # Quality score = average across all scored axes (plan/code/halluc/instr/json/tool read/edit/seq)
+        # Quality score = average across all scored axes (plan/code/halluc/instr/json/tool read/edit/seq/agent)
         quality_vals = [row[k] for k in QUALITY_AXES if row[k] is not None]
         row["quality"] = round(sum(quality_vals) / len(quality_vals), 2) if quality_vals else None
         
@@ -107,13 +107,13 @@ def print_table(rows):
     print("ALL-TIME RANKING (averages across recorded runs, sorted by avg final)")
     print(f"{'='*160}")
     print(f"{'Rank':<4} {'Model':<40} {'Runs':<5} {'S/F':<7} {'Plan':<5} {'Code':<5} {'Halluc':<7} "
-          f"{'Instr':<6} {'JSON':<5} {'TRead':<6} {'TEdit':<6} {'TSeq':<5} {'Qual':<6} {'Speed':<6} {'Final':<6} {'Verdict'}")
+          f"{'Instr':<6} {'JSON':<5} {'TRead':<6} {'TEdit':<6} {'TSeq':<5} {'Agent':<6} {'Qual':<6} {'Speed':<6} {'Final':<6} {'Verdict'}")
     print(f"{'-'*160}")
     for i, r in enumerate(rows, 1):
         print(f"{i:<4} {r['model']:<40} {r['runs']:<5} {str(r['success']) + '/' + str(r['fail']):<7} "
               f"{fmt(r['planning']):<5} {fmt(r['correctness']):<5} {fmt(r['hallucination']):<7} "
               f"{fmt(r['instruction']):<6} {fmt(r['json']):<5} {fmt(r['tool_read']):<6} "
-              f"{fmt(r['tool_edit']):<6} {fmt(r['tool_sequence']):<5} {fmt(r['quality']):<6} "
+              f"{fmt(r['tool_edit']):<6} {fmt(r['tool_sequence']):<5} {fmt(r['agent']):<6} {fmt(r['quality']):<6} "
               f"{fmt(r['speed']):<6} {fmt(r['final']):<6} {(r['verdict'] or '')[:60]}")
     print(f"{'='*160}")
 
@@ -127,6 +127,8 @@ def ai_summary(rows):
         "json (structured output), tool_read (locating a bug via a read_file tool call), "
         "tool_edit (multi-file refactor via edit_file tool calls), "
         "tool_sequence (correct read-then-edit tool call ordering), "
+        "agent (interactive multi-turn agentic session: explore an unseen repo via tool calls, "
+        "find and fix two planted bugs, verify with tests — the strongest signal for agentic coding), "
         "speed (relative latency score 0-10), final (0.7*quality + 0.3*speed). "
         "Metadata: context_window, max_output_tokens, reasoning capability (yes/no/?), input_cost_1M, output_cost_1M.\n\n"
         f"```json\n{json.dumps(compact, indent=1)}\n```\n\n"
@@ -158,7 +160,7 @@ def export_csv(rows, filename):
     fieldnames = [
         "model", "runs", "success", "fail",
         "planning", "correctness", "hallucination", "instruction", "json",
-        "tool_read", "tool_edit", "tool_sequence",
+        "tool_read", "tool_edit", "tool_sequence", "agent",
         "quality", "speed", "final",
         "context_window", "max_output_tokens", "reasoning",
         "input_cost_1M", "output_cost_1M", "verdict"
