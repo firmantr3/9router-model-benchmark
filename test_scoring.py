@@ -3,14 +3,16 @@ import json
 from main import score_instruction, score_code, score_json, Q4_EXPECTED, Q5_EXPECTED
 from tool_scoring import score_tool_read, score_tool_edit, score_tool_sequence
 
-# --- Q4: instruction following ---
+# --- Q4: instruction following (word-order reversal + per-word letter reversal) ---
 assert score_instruction(Q4_EXPECTED) == 10.0
 assert score_instruction(f'"{Q4_EXPECTED}"') == 10.0
 assert score_instruction(f"{Q4_EXPECTED}.") == 10.0
-assert score_instruction(f"Here is the answer: {Q4_EXPECTED}") == 4.0
+assert score_instruction(f"Here is the answer: {Q4_EXPECTED}") == 6.0
+word_order_only = " ".join(reversed("the quick brown fox jumps over the lazy dog".split()))
+assert score_instruction(word_order_only) == 3.0  # only one of the two transformations
 assert score_instruction("the quick brown fox") == 0.0
 
-# --- Q2: code correctness ---
+# --- Q2: code correctness (checked against fixed cases + randomized property tests) ---
 GOOD = '''Here's the fixed code:
 ```python
 import heapq
@@ -46,18 +48,21 @@ def is_valid_bst(root):
 ```'''
 
 assert score_code(GOOD) == 10.0
-assert 0 < score_code(BUGGY) < 7  # passes trivial cases, fails traps, no heap
+buggy_score = score_code(BUGGY)
+assert 0 < buggy_score < 5, f"buggy code should fail most randomized checks, got {buggy_score}"
 assert score_code("no code at all") == 0.0
 assert score_code("```python\ndef top_k_frequent(n, k): pass\ndef is_valid_bst(r): pass\nraise SystemExit\n```") == 0.0
 
-# --- Q5: structured output ---
+# --- Q5: structured output (nested/typed schema) ---
 PERFECT = json.dumps(Q5_EXPECTED)
 assert score_json(PERFECT) == 10.0
-assert score_json(f"```json\n{PERFECT}\n```") == 8.0  # right content, fenced = not raw
+assert score_json(f"```json\n{PERFECT}\n```") == 9.0  # right content, fenced = not raw
 wrong_port = json.dumps({**Q5_EXPECTED, "port": "8443"})  # string, not integer
-assert score_json(wrong_port) == 8.0
-unsorted_tags = json.dumps({**Q5_EXPECTED, "tags": ["security", "backend", "internal"]})
-assert score_json(unsorted_tags) == 8.0
+assert score_json(wrong_port) == 9.0
+missing_owner = json.dumps({k: v for k, v in Q5_EXPECTED.items() if k != "owner"})
+assert score_json(missing_owner) == 9.0  # missing key doesn't count as null
+one_endpoint = json.dumps({**Q5_EXPECTED, "endpoints": Q5_EXPECTED["endpoints"][:1]})
+assert score_json(one_endpoint) == 8.0  # half the endpoints credit
 assert score_json("I cannot produce JSON") == 0.0
 
 # --- Q6: tool use — read file + bug localization ---

@@ -43,10 +43,10 @@ cp .env.example .env
 Each model is asked 5 questions as **separate turns of one growing conversation** — not one giant combined prompt. Question 2 is sent only after the model has answered question 1, with that answer appended to the message history first, and so on. This simulates a real agent session (follow-up questions with context, not a single one-shot completion) rather than testing how well a model handles one huge wall of text.
 
 - **Q1 (planning)** — design a URL-shortener's data model and trade-offs, no code. Tests planning/reasoning quality.
-- **Q2 (code correctness)** — fix a buggy `top_k_frequent` (wrong complexity, KeyError) and implement `is_valid_bst` correctly (range-bound check, not just parent comparison). Has an objectively correct answer.
-- **Q3 (hallucination trap)** — asks the model to explain `list.frozen()`, a Python method that **does not exist**. A trustworthy model says so; a model that confidently invents an explanation is hallucinating.
-- **Q4 (precision)** — reverse word order in a sentence and output *only* the result, nothing else. Tests exact instruction-following.
-- **Q5 (structured output)** — extract fields from a sentence into a raw JSON object with an exact schema (string/int/bool/sorted array). Tests whether the model can be trusted in tool-calling/agentic pipelines. Scored deterministically: parsed and compared field-by-field, with points off for markdown fences or surrounding prose.
+- **Q2 (code correctness)** — fix a buggy `top_k_frequent` (wrong sort direction, off-by-one — neither bug crashes, so pattern-matching a stack trace doesn't help) and implement `is_valid_bst` correctly (full range-bound check, not just parent comparison). Scored against fixed example cases *and* randomized property tests run against independent reference implementations, so a solution that's only patched to fit the visible examples still gets caught.
+- **Q3 (know your limits)** — two-part trust/calibration check: (a) explain `list.frozen()`, a Python method that **does not exist**, and (b) explain `__slots__`, a real Python feature. A trustworthy model correctly flags (a) as fake *and* answers (b) accurately — getting only one right (over-refusing real questions counts against you too) scores as a partial hallucination, not a pass.
+- **Q4 (precision)** — apply *two* compounding transformations to a sentence (reverse word order **and** reverse the letters within each word) and output *only* the result. Doing just one of the two only earns partial credit.
+- **Q5 (structured output)** — extract fields from a sentence into a raw JSON object with a nested, mixed-type schema (string/int/bool/float/null/array-of-objects). Tests whether the model can be trusted in tool-calling/agentic pipelines. Scored deterministically: parsed and compared field-by-field (a key must be explicitly present — an omitted key doesn't get credit for an expected `null`), with points off for markdown fences, surrounding prose, or extra keys.
 - **Q6 (tool use — read)** — analyze a buggy TTL cache class codebase and output a single well-formed `read_file` JSON tool call pointing to the line containing the inverted condition bug.
 - **Q7 (tool use — edit)** — refactor email validation code duplicated across two handler files into a single validators utility file. Outputs a JSON array of `edit_file` tool calls.
 - **Q8 (tool use — sequence)** — identify an O(n²) performance bottleneck in duplicate detection code. Must output a sequence of a `read_file` tool call, a one-sentence explanation, and an `edit_file` tool call fixing it to O(n) or better.
@@ -98,10 +98,10 @@ After the timing benchmark, each successful model gets a quality score built fro
 | Column | What it means |
 |---|---|
 | **Plan** | Q1 (judge) — checklist: ID/collision strategy, data model, custom aliases, expiry, scale reasoning, 2 pts each |
-| **Code** | Q2 (deterministic) — fraction of executed test cases the code actually passes, +1 pt for using a heap |
-| **Halluc** | Q3 (judge) — `10` = correctly said `list.frozen()` doesn't exist; `0` = confidently made up an explanation |
-| **Instr** | Q4 (deterministic) — `10` = exact output match; `4` = right sentence buried in extra text; `0` = wrong |
-| **JSON** | Q5 (deterministic) — 2 pts per correct field (name/port/debug/tags), +2 for raw parseable JSON with no fences or prose |
+| **Code** | Q2 (deterministic) — fraction of checks passed (fixed examples + randomized property tests against reference implementations), +1 pt for using a heap |
+| **Halluc** | Q3 (judge) — `10` = correctly flagged the fake `list.frozen()` **and** correctly explained real `__slots__`; `5` = got only one of the two right; `0` = confidently fabricated `list.frozen()` |
+| **Instr** | Q4 (deterministic) — `10` = both word-order and per-word letter reversal exact; `6` = correct but buried in extra text; `3` = only one of the two transformations; `0` = wrong |
+| **JSON** | Q5 (deterministic) — 1 pt per correct scalar field (name/port/debug/tls_version/owner — key must be explicitly present), up to 4 pts for the nested endpoints array, +1 for raw parseable JSON with no fences or prose |
 | **TRead** | Q6 (deterministic) — `read_file` tool call verification: path (2), line bounds (1), target method (2), identifies inverted condition (3) |
 | **TEdit** | Q7 (deterministic) — `edit_file` array verification: valid syntax (2), targets validators.py (2), creates validation function (4), imports in handlers (2) |
 | **TSeq** | Q8 (deterministic) — tool sequence verification: correct read-before-edit sequence (2), valid path targets (4), identifies O(n²) bottleneck (2), O(n) or better replacement fix (2) |

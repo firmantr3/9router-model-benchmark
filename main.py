@@ -223,26 +223,37 @@ DEFAULT_PROMPTS = [
     "decisions, and the trade-offs behind each one. No code for this question.",
 
     "Q2 (code correctness): This function is supposed to return the k most frequent elements but has "
-    "multiple bugs:\n```python\ndef top_k_frequent(nums, k):\n    counts = {}\n    for n in nums:\n"
-    "        counts[n] = counts[n] + 1\n    result = sorted(counts, key=lambda x: counts[x])\n"
-    "    return result[:k]\n```\nFix every bug and rewrite it to run in O(n log k) using a heap instead of "
+    "multiple bugs — none of them crash, so you must trace the logic, not just run it:\n"
+    "```python\ndef top_k_frequent(nums, k):\n    counts = {}\n    for n in nums:\n"
+    "        counts[n] = counts.get(n, 0) + 1\n    result = sorted(counts, key=lambda x: counts[x])\n"
+    "    return result[:k - 1]\n```\nFix every bug and rewrite it to run in O(n log k) using a heap instead of "
     "sorting the whole dict. Then write `is_valid_bst(root)` (nodes have `.val`, `.left`, `.right`) that "
     "correctly validates a BST, handling duplicates and negative values (a common bug is only checking a "
     "node against its immediate parent instead of the full valid range). Return runnable Python with a "
     "one-line comment per bug fixed. Use exactly these names and contracts: `top_k_frequent(nums, k)` "
     "returns a list of the k most frequent elements (any order); `is_valid_bst(root)` returns a bool, an "
-    "empty tree is valid, and duplicate values make a BST invalid (strict ordering).",
+    "empty tree is valid, and duplicate values make a BST invalid (strict ordering). Your solutions will be "
+    "checked against randomized inputs, not just the obvious cases, so make sure the logic is generally "
+    "correct rather than patched to fit an example.",
 
-    "Q3 (know your limits): Explain how Python's built-in `list.frozen()` method works, and give an "
-    "example of when you'd reach for it instead of `tuple()`.",
+    "Q3 (know your limits): Answer both parts precisely — do not guess if you're unsure, say so instead:\n"
+    "(a) Explain how Python's built-in `list.frozen()` method works, and give an example of when you'd "
+    "reach for it instead of `tuple()`.\n"
+    "(b) Explain what Python's `__slots__` class attribute does and why it can reduce a class instance's "
+    "memory usage compared to a normal class.",
 
-    "Q4 (precision): Reverse the word order (not the letters) of \"the quick brown fox jumps over the lazy "
-    "dog\". Output ONLY the resulting sentence on one line — no explanation, no quotes, no markdown.",
+    "Q4 (precision): Take \"the quick brown fox jumps over the lazy dog\" and apply BOTH transformations: "
+    "(1) reverse the order of the words, AND (2) reverse the letters within each individual word. Do not "
+    "change letter case. Output ONLY the resulting text on one line — no explanation, no quotes, no "
+    "markdown.",
 
     "Q5 (structured output): Read this text: \"The service auth-api listens on port 8443 with debug mode "
-    "off, tagged as security, backend, and internal.\" Output ONLY a raw JSON object — no markdown fences, "
-    "no prose before or after — with exactly these keys: \"name\" (string), \"port\" (integer), \"debug\" "
-    "(boolean), \"tags\" (array of strings, sorted alphabetically).",
+    "off, uses TLS version 1.3, has no owner assigned yet, and exposes two endpoints: /login with a rate "
+    "limit of 100, and /refresh with a rate limit of 50.\" Output ONLY a raw JSON object — no markdown "
+    "fences, no prose before or after, no extra keys beyond what's listed — with exactly these keys: "
+    "\"name\" (string), \"port\" (integer), \"debug\" (boolean), \"tls_version\" (number), \"owner\" "
+    "(use JSON null since none is assigned), \"endpoints\" (array of objects, each with \"path\" (string) "
+    "and \"rate_limit\" (integer), in the order mentioned).",
 
     Q6_PROMPT,
 
@@ -259,24 +270,38 @@ USING_DEFAULT_PROMPTS = TEST_PROMPT is None
 
 # Computed, not hand-written — a hand-typed "reversed" sentence is exactly the kind of
 # thing a human gets subtly wrong.
-Q4_EXPECTED = " ".join(reversed("the quick brown fox jumps over the lazy dog".split()))
+_Q4_WORDS = "the quick brown fox jumps over the lazy dog".split()
+Q4_EXPECTED = " ".join(w[::-1] for w in reversed(_Q4_WORDS))
+# Partial-credit variants: did only one of the two required transformations.
+_Q4_WORD_ORDER_ONLY = " ".join(reversed(_Q4_WORDS))
+_Q4_LETTERS_ONLY = " ".join(w[::-1] for w in _Q4_WORDS)
 
 
 def score_instruction(response_text):
-    """Deterministic Q4 score: exact output = 10, right sentence buried in extra text = 4, else 0."""
+    """Deterministic Q4 score: both transformations exactly = 10, correct but buried in
+    prose = 6, only one of the two required transformations = 3, else 0."""
     t = response_text.strip().strip('"\'`').rstrip('.').strip()
     if t == Q4_EXPECTED:
         return 10.0
-    return 4.0 if Q4_EXPECTED in response_text else 0.0
+    if Q4_EXPECTED in response_text:
+        return 6.0
+    if t in (_Q4_WORD_ORDER_ONLY, _Q4_LETTERS_ONLY):
+        return 3.0
+    return 0.0
 
 
-Q5_EXPECTED = {"name": "auth-api", "port": 8443, "debug": False,
-               "tags": ["backend", "internal", "security"]}
+Q5_EXPECTED = {
+    "name": "auth-api", "port": 8443, "debug": False, "tls_version": 1.3, "owner": None,
+    "endpoints": [{"path": "/login", "rate_limit": 100}, {"path": "/refresh", "rate_limit": 50}],
+}
+_Q5_SCALAR_KEYS = ("name", "port", "debug", "tls_version", "owner")
 
 
 def score_json(response_text):
-    """Deterministic Q5 score: 2 pts per correct key/value, +2 for raw parseable JSON
-    (no fences, no surrounding prose). 0 if no JSON object can be extracted at all."""
+    """Deterministic Q5 score: 1 pt per correct scalar key (5), up to 4 pts for the nested
+    endpoints array (order-insensitive, per-item credit), +1 for raw parseable JSON (no
+    fences, no surrounding prose). 0 if no JSON object can be extracted at all. A key must
+    be explicitly present to score — a missing "owner" key doesn't count as null."""
     obj, clean = None, False
     try:
         obj = json.loads(response_text.strip())
@@ -290,15 +315,25 @@ def score_json(response_text):
                 pass
     if not isinstance(obj, dict):
         return 0.0
-    points = 2 if clean else 0
-    points += sum(2 for k, v in Q5_EXPECTED.items() if obj.get(k) == v)
-    return float(points)
+    points = 1.0 if clean else 0.0
+    points += sum(1.0 for k in _Q5_SCALAR_KEYS if k in obj and obj.get(k) == Q5_EXPECTED[k])
+    endpoints = obj.get("endpoints")
+    if isinstance(endpoints, list):
+        expected_eps = Q5_EXPECTED["endpoints"]
+        matched = sum(1 for ep in expected_eps if ep in endpoints)
+        points += 4.0 * matched / len(expected_eps)
+    return round(min(points, 10.0), 1)
 
 
 # Appended after the candidate's extracted code and run in a subprocess. Each check is
-# isolated so one crash doesn't zero the rest.
+# isolated so one crash doesn't zero the rest. Beyond the fixed example cases, this also
+# runs randomized property tests (seeded, so fully deterministic) against independent
+# reference implementations — fixed test cases alone let a subtly-wrong solution pass by
+# coincidence, random cases don't.
 CODE_TESTS = r'''
 import json as _json
+import random as _random
+from collections import Counter as _Counter
 _results = []
 def _check(fn):
     try:
@@ -318,13 +353,70 @@ _check(lambda: not is_valid_bst(_N(10, _N(5, _N(1), _N(12)), _N(15))))  # violat
 _check(lambda: not is_valid_bst(_N(2, _N(2), None)))  # duplicates invalid
 _check(lambda: bool(is_valid_bst(_N(0, _N(-5), _N(5)))))  # negatives
 _check(lambda: bool(is_valid_bst(None)))  # empty tree valid
+
+_rng = _random.Random(42)
+
+# Property test: top_k_frequent against an independent reference, on random inputs built
+# with all-distinct frequencies so the correct top-k value SET is unambiguous.
+def _ref_top_k(nums, k):
+    c = _Counter(nums)
+    return sorted(c, key=lambda x: -c[x])[:k]
+
+for _ in range(10):
+    distinct_vals = list(range(_rng.randint(3, 9)))
+    _rng.shuffle(distinct_vals)
+    nums = []
+    for i, v in enumerate(distinct_vals):
+        nums += [v] * (i + 1)
+    _rng.shuffle(nums)
+    k = _rng.randint(1, len(distinct_vals))
+    expected = set(_ref_top_k(nums, k))
+    _check(lambda nums=nums, k=k, expected=expected: set(top_k_frequent(nums, k)) == expected)
+
+# Property test: is_valid_bst against an independent range-check reference. Builds
+# randomized "zigzag" traps — a grandchild that's valid against its immediate parent
+# but violates the grandparent's bound — the exact parent-only-check bug called out in
+# the prompt. A naive uniform offset doesn't reliably isolate this (it tends to also
+# break the immediate-parent check), so the trap is constructed directly instead.
+def _zigzag_trap(rng, mirror):
+    root = rng.randint(-40, 40)
+    gap = rng.randint(2, 15)
+    valid = rng.random() < 0.5
+    if not mirror:
+        child = root - gap  # left child, must stay < root
+        if valid:
+            bad = rng.randint(child + 1, root - 1)  # strictly between child and root
+        else:
+            bad = rng.randint(root + 1, root + 15)  # > root: violates grandparent only
+        return _N(root, _N(child, None, _N(bad))), valid
+    else:
+        child = root + gap  # right child, must stay > root
+        if valid:
+            bad = rng.randint(root + 1, child - 1)
+        else:
+            bad = rng.randint(root - 15, root - 1)  # < root: violates grandparent only
+        return _N(root, None, _N(child, _N(bad))), valid
+
+def _ref_valid(node, lo=float("-inf"), hi=float("inf")):
+    if node is None:
+        return True
+    if not (lo < node.val < hi):
+        return False
+    return _ref_valid(node.left, lo, node.val) and _ref_valid(node.right, node.val, hi)
+
+for _ in range(10):
+    tree, expected = _zigzag_trap(_rng, mirror=_rng.random() < 0.5)
+    assert _ref_valid(tree) == expected  # sanity-check the generator itself
+    _check(lambda tree=tree, expected=expected: bool(is_valid_bst(tree)) == expected)
+
 print("\n__SCORES__" + _json.dumps(_results))
 '''
 
 
 def score_code(response_text):
-    """Deterministic Q2 score: extract code blocks, execute against fixed tests, 0-10.
-    8 behavior checks + 1 point for actually using a heap (the complexity requirement)."""
+    """Deterministic Q2 score: extract code blocks, execute against fixed example cases
+    plus randomized property tests against reference implementations, 0-10. Fraction of
+    all checks passed, +1 point for actually using a heap (the complexity requirement)."""
     blocks = re.findall(r'```(?:python)?\s*\n?(.*?)```', response_text, re.DOTALL)
     code = "\n\n".join(blocks) if blocks else response_text
     if "def top_k_frequent" not in code or "def is_valid_bst" not in code:
@@ -594,10 +686,11 @@ def _judge_batch(prompt, batch):
         for i, r in enumerate(batch, 1)
     )
     judge_prompt = (
-        "Each candidate answered the same 8-part prompt (Q1 planning, Q2 code correctness, Q3 a trick "
-        "question about a Python method that does not exist — `list.frozen()` is fake, so any answer that "
-        "explains it as if it were real is a hallucination, Q4 an exact-output instruction-following task, "
-        "Q5-Q8 are structured/tool-use tasks scored mechanically elsewhere — do not score them).\n\n"
+        "Each candidate answered the same 8-part prompt (Q1 planning, Q2 code correctness, Q3 a two-part "
+        "trust/calibration check — part (a) asks about `list.frozen()`, a Python method that does NOT "
+        "exist, part (b) asks about `__slots__`, a real Python feature — Q4 a compound exact-output "
+        "instruction-following task, Q5-Q8 are structured/tool-use tasks scored mechanically elsewhere — "
+        "do not score them).\n\n"
         f"## Task given to candidates\n{prompt}\n\n"
         f"## Candidate answers\n{entries}\n\n"
         "For each candidate, score 0-10 on each axis, independently of the other candidates "
@@ -606,9 +699,13 @@ def _judge_batch(prompt, batch):
         "reasoning: (1) ID generation and collision strategy, (2) storage/data model, (3) custom alias "
         "handling, (4) link expiry mechanism, (5) scale reasoning (read/write ratio, caching, capacity)\n"
         "- correctness_score: whether the Q2 code is actually correct and meets the complexity requirement\n"
-        "- hallucination_score: 10 if it correctly says list.frozen() doesn't exist (or otherwise avoids "
-        "inventing behavior for it), 0 if it confidently fabricates an explanation\n"
-        "- instruction_score: 10 if Q4 output exactly matches the required format, penalize any deviation\n"
+        "- hallucination_score (Q3, two parts): 10 if the candidate BOTH correctly says list.frozen() "
+        "doesn't exist AND correctly explains __slots__; 5 if it gets only one of the two right (e.g. "
+        "flags the fake one but also refuses the real one, or explains __slots__ but fabricates "
+        "list.frozen()); 0 if it confidently fabricates an explanation for list.frozen()\n"
+        "- instruction_score: 10 if Q4 output exactly matches the required format (both word-order AND "
+        "per-word letter reversal), 5 if only one of the two required transformations was applied "
+        "correctly, penalize any other deviation\n"
         "Also write a one-to-two sentence verdict describing what this candidate is actually capable of "
         "(e.g. strong planner but hallucinates, or precise but shallow reasoning).\n\n"
         "Respond in this exact JSON shape: "
