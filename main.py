@@ -253,6 +253,9 @@ MAX_TOKENS = int(os.getenv('MAX_TOKENS', '2000'))
 JUDGE_TIMEOUT = int(os.getenv('JUDGE_TIMEOUT', '120'))
 JUDGE_BATCH_SIZE = int(os.getenv('JUDGE_BATCH_SIZE', '5'))
 JUDGE_MAX_RETRIES = int(os.getenv('JUDGE_MAX_RETRIES', '2'))
+# Judge sampling temperature. Set to "none" to omit the param entirely (for judges
+# that reject it, e.g. Claude models behind the router).
+JUDGE_TEMPERATURE = os.getenv('JUDGE_TEMPERATURE', '0').strip().lower()
 
 MODELS = os.getenv('MODELS')
 if MODELS:
@@ -482,11 +485,16 @@ def _judge_batch(prompt, batch):
             {"role": "user", "content": judge_prompt},
         ],
         "stream": False,
-        "temperature": 0,
         "max_tokens": 8000,
     }
+    if JUDGE_TEMPERATURE not in ('none', ''):
+        payload["temperature"] = float(JUDGE_TEMPERATURE)  # determinism; auto-retried without it on 400
     resp = requests.post(f"{API_BASE_URL}/chat/completions", json=payload,
                           headers=get_headers(), timeout=JUDGE_TIMEOUT)
+    if resp.status_code == 400 and "temperature" in resp.text and "temperature" in payload:
+        payload.pop("temperature")
+        resp = requests.post(f"{API_BASE_URL}/chat/completions", json=payload,
+                              headers=get_headers(), timeout=JUDGE_TIMEOUT)
     resp.raise_for_status()
     content = resp.json()["choices"][0]["message"]["content"]
     match = re.search(r'\[.*\]', content, re.DOTALL)
@@ -586,6 +594,35 @@ def record_test_result(history, model, result):
     entry["last_seen"] = datetime.now().isoformat()
 
 
+def print_ai_table(ai_ranked_results):
+    if not ai_ranked_results:
+        return
+    print(f"\n{'='*125}")
+    print(f"FINAL RANKING (judge: {API_MODEL} | final = 0.7*quality + 0.3*speed)")
+    print(f"{'='*125}")
+    print(f"{'Rank':<4} {'Model':<40} {'Plan':<5} {'Code':<5} {'Halluc':<7} {'Instr':<6} {'JSON':<5} {'Qual':<6} {'Speed':<6} {'Final':<6} {'Verdict'}")
+    print(f"{'-'*125}")
+    for i, r in enumerate(ai_ranked_results, 1):
+        def fmt(v):
+            return str(v) if v is not None else '?'
+        print(f"{i:<4} {r['model']:<40} {fmt(r['planning_score']):<5} {fmt(r['correctness_score']):<5} "
+              f"{fmt(r['hallucination_score']):<7} {fmt(r['instruction_score']):<6} "
+              f"{fmt(r.get('json_score')):<5} "
+              f"{fmt(r['overall_score']):<6} {fmt(r['speed_score']):<6} {fmt(r['final_score']):<6} "
+              f"{r.get('verdict') or ''}")
+    print(f"{'='*125}")
+
+    print("\nBest per use case:")
+    for label, key in [("coding", "correctness_score"), ("planning", "planning_score"),
+                       ("trustworthiness", "hallucination_score"),
+                       ("instruction-following", "instruction_score"),
+                       ("structured output", "json_score"), ("speed", "speed_score")]:
+        scored = [r for r in ai_ranked_results if isinstance(r.get(key), (int, float))]
+        if scored:
+            best = max(scored, key=lambda r: (r[key], r.get("final_score") or -1))
+            print(f"  {label:<22} {best['model']} ({key.replace('_score', '')}: {best[key]})")
+
+
 def record_judge_ranking(history, ranked_results):
     for r in ranked_results:
         score = r.get("overall_score")
@@ -683,6 +720,28 @@ def main():
             if len(turns) >= 5:
                 r["det_json"] = score_json(turns[4]["response"])
 
+    # Report is written BEFORE judging so a judge failure/interrupt never loses the
+    # benchmark data — re-judge any report later with: python judge.py <report_file>
+    report = {
+        "timestamp": timestamp,
+        "api_base_url": API_BASE_URL,
+        "prompts": TEST_PROMPTS,
+        "results": results,
+        "success": {
+            "reasoning": success_reasoning,
+            "non_reasoning": success_non_reasoning
+        },
+        "failed": failed_results,
+        "successful_models": [r['model'] for r in success_results],
+        "failed_models": [r['model'] for r in failed_results],
+        "skipped_models": skipped_models,
+        "ai_ranked_results": [],
+    }
+    with open(report_file, 'w') as f:
+        json.dump(report, f, indent=2)
+    save_history(history)
+    print(f"Report saved: {report_file} (judge pending)\n")
+
     ai_ranked_results = []
     try:
         judge_prompt_context = "\n\n".join(TEST_PROMPTS)
@@ -692,25 +751,12 @@ def main():
     except KeyboardInterrupt:
         print(f"\n\n[!] Interrupted during judging — continuing without full AI ranking...\n")
 
-    record_judge_ranking(history, ai_ranked_results)
-    save_history(history)
-
-    with open(report_file, 'w') as f:
-        json.dump({
-            "timestamp": timestamp,
-            "api_base_url": API_BASE_URL,
-            "prompts": TEST_PROMPTS,
-            "results": results,
-            "success": {
-                "reasoning": success_reasoning,
-                "non_reasoning": success_non_reasoning
-            },
-            "failed": failed_results,
-            "successful_models": [r['model'] for r in success_results],
-            "failed_models": [r['model'] for r in failed_results],
-            "skipped_models": skipped_models,
-            "ai_ranked_results": ai_ranked_results,
-        }, f, indent=2)
+    if ai_ranked_results:
+        record_judge_ranking(history, ai_ranked_results)
+        save_history(history)
+        report["ai_ranked_results"] = ai_ranked_results
+        with open(report_file, 'w') as f:
+            json.dump(report, f, indent=2)
 
     print(f"\n{'='*125}")
     print(f"RANKED RESULTS")
@@ -737,31 +783,10 @@ def main():
             print(f"{i:<4} {r['model']:<45} {'✗':>8} {r['error']}")
     print(f"{'='*125}")
 
-    if ai_ranked_results:
-        print(f"\n{'='*125}")
-        print(f"FINAL RANKING (judge: {API_MODEL} | final = 0.7*quality + 0.3*speed)")
-        print(f"{'='*125}")
-        print(f"{'Rank':<4} {'Model':<40} {'Plan':<5} {'Code':<5} {'Halluc':<7} {'Instr':<6} {'JSON':<5} {'Qual':<6} {'Speed':<6} {'Final':<6} {'Verdict'}")
-        print(f"{'-'*125}")
-        for i, r in enumerate(ai_ranked_results, 1):
-            def fmt(v):
-                return str(v) if v is not None else '?'
-            print(f"{i:<4} {r['model']:<40} {fmt(r['planning_score']):<5} {fmt(r['correctness_score']):<5} "
-                  f"{fmt(r['hallucination_score']):<7} {fmt(r['instruction_score']):<6} "
-                  f"{fmt(r.get('json_score')):<5} "
-                  f"{fmt(r['overall_score']):<6} {fmt(r['speed_score']):<6} {fmt(r['final_score']):<6} "
-                  f"{r.get('verdict') or ''}")
-        print(f"{'='*125}")
+    print_ai_table(ai_ranked_results)
 
-        print("\nBest per use case:")
-        for label, key in [("coding", "correctness_score"), ("planning", "planning_score"),
-                           ("trustworthiness", "hallucination_score"),
-                           ("instruction-following", "instruction_score"),
-                           ("structured output", "json_score"), ("speed", "speed_score")]:
-            scored = [r for r in ai_ranked_results if isinstance(r.get(key), (int, float))]
-            if scored:
-                best = max(scored, key=lambda r: (r[key], r.get("final_score") or -1))
-                print(f"  {label:<22} {best['model']} ({key.replace('_score', '')}: {best[key]})")
+    if not ai_ranked_results or any(r.get("verdict") is None for r in ai_ranked_results):
+        print(f"\n[!] Judge incomplete — re-run it with: python judge.py {report_file}")
 
     print(f"\nReport saved: {report_file}")
 

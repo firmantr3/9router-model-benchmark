@@ -33,6 +33,7 @@ cp .env.example .env
 - `EXCLUDE_MODELS` — Comma-separated models to skip (supports wildcards, e.g. `*/gpt-oss-*`)
 - `API_MODEL` — Model used as the LLM judge (default: `oc/deepseek-v4-flash-free`), called against the same `API_BASE_URL`
 - `JUDGE_TIMEOUT` — Timeout in seconds per judge call (default: 60)
+- `JUDGE_TEMPERATURE` — Sampling temperature for the judge (default: `0` for repeatable scores). Set to `none` to omit the param entirely for judge models that reject it; a 400 mentioning `temperature` is auto-retried without it either way.
 - `JUDGE_BATCH_SIZE` — Max candidates sent to the judge per call (default: 8). Each model is scored independently on absolute rubric criteria, not compared against the others, so splitting into batches when testing many models doesn't lose scoring quality — it just avoids overflowing the judge's context/output limit.
 
 ## Test Prompt
@@ -53,7 +54,17 @@ Override with your own `TEST_PROMPT`, separating questions with `\n---\n`, if yo
 python main.py
 ```
 
-Results are saved to `reports/benchmark_YYYYMMDD_HHMMSS.json` (gitignored).
+Results are saved to `reports/benchmark_YYYYMMDD_HHMMSS.json` (gitignored). The report is written **before** judging starts, so a judge failure never loses benchmark data.
+
+### Re-running the judge
+
+If judging fails or times out (the run prints `[!] Judge incomplete`), re-run just the judge against the saved report — no models are re-tested, the stored responses and deterministic scores are reused:
+
+```bash
+python judge.py reports/benchmark_YYYYMMDD_HHMMSS.json
+```
+
+This overwrites `ai_ranked_results` in the report, updates all-time history, and prints the final ranking table. Judge timing out on large batches? Lower `JUDGE_BATCH_SIZE` (fewer transcripts per judge call) or raise `JUDGE_TIMEOUT`.
 
 ## Model Metadata Fields
 
