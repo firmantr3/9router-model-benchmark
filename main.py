@@ -413,12 +413,22 @@ print("\n__SCORES__" + _json.dumps(_results))
 '''
 
 
+def _extract_code(response_text):
+    """Pull code out of markdown fences. Falls back to everything after an unclosed
+    opening fence (a model that forgets the trailing ``` is a formatting slip, not a
+    reason to execute the raw markdown — including the backticks — as Python)."""
+    blocks = re.findall(r'```(?:python)?\s*\n?(.*?)```', response_text, re.DOTALL)
+    if blocks:
+        return "\n\n".join(blocks)
+    m = re.search(r'```(?:python)?\s*\n?', response_text)
+    return response_text[m.end():] if m else response_text
+
+
 def score_code(response_text):
     """Deterministic Q2 score: extract code blocks, execute against fixed example cases
     plus randomized property tests against reference implementations, 0-10. Fraction of
     all checks passed, +1 point for actually using a heap (the complexity requirement)."""
-    blocks = re.findall(r'```(?:python)?\s*\n?(.*?)```', response_text, re.DOTALL)
-    code = "\n\n".join(blocks) if blocks else response_text
+    code = _extract_code(response_text)
     if "def top_k_frequent" not in code or "def is_valid_bst" not in code:
         return 0.0
     try:

@@ -47,6 +47,12 @@ def is_valid_bst(root):
     return is_valid_bst(root.left) and is_valid_bst(root.right)  # parent-only check bug
 ```'''
 
+# Unclosed fence (model forgets the trailing ```) must still be scored, not zeroed —
+# regression test for a real run where gpt-4.1 wrote fully correct code but got a hard
+# 0.0 because the raw markdown (including backticks) was executed as-is.
+UNCLOSED_FENCE = GOOD.rstrip()[:-3]  # strip the closing ``` off an otherwise-correct answer
+assert score_code(UNCLOSED_FENCE) == 10.0, "unclosed fence should not zero out correct code"
+
 assert score_code(GOOD) == 10.0
 buggy_score = score_code(BUGGY)
 assert 0 < buggy_score < 5, f"buggy code should fail most randomized checks, got {buggy_score}"
