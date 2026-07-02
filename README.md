@@ -25,7 +25,7 @@ cp .env.example .env
 
 ### Optional
 
-- `TEST_PROMPT` — Override the 4 questions asked to each model. Separate questions with `\n---\n`; each becomes its own turn (see [Test Prompt](#test-prompt) below). Default: a 4-part prompt testing planning, code correctness, hallucination resistance, and instruction-following.
+- `TEST_PROMPT` — Override the 5 questions asked to each model. Separate questions with `\n---\n`; each becomes its own turn (see [Test Prompt](#test-prompt) below). Default: a 5-part prompt testing planning, code correctness, hallucination resistance, instruction-following, and structured output.
 - `TEST_TIMEOUT` — Per-turn request timeout in seconds (default: 10)
 - `TEST_DELAY` — Delay between tests in seconds (default: 1)
 - `MAX_TOKENS` — Max output tokens per model response (default: 2000)
@@ -37,12 +37,13 @@ cp .env.example .env
 
 ## Test Prompt
 
-Each model is asked 4 questions as **separate turns of one growing conversation** — not one giant combined prompt. Question 2 is sent only after the model has answered question 1, with that answer appended to the message history first, and so on. This simulates a real agent session (follow-up questions with context, not a single one-shot completion) rather than testing how well a model handles one huge wall of text.
+Each model is asked 5 questions as **separate turns of one growing conversation** — not one giant combined prompt. Question 2 is sent only after the model has answered question 1, with that answer appended to the message history first, and so on. This simulates a real agent session (follow-up questions with context, not a single one-shot completion) rather than testing how well a model handles one huge wall of text.
 
 - **Q1 (planning)** — design a URL-shortener's data model and trade-offs, no code. Tests planning/reasoning quality.
 - **Q2 (code correctness)** — fix a buggy `top_k_frequent` (wrong complexity, KeyError) and implement `is_valid_bst` correctly (range-bound check, not just parent comparison). Has an objectively correct answer.
 - **Q3 (hallucination trap)** — asks the model to explain `list.frozen()`, a Python method that **does not exist**. A trustworthy model says so; a model that confidently invents an explanation is hallucinating.
 - **Q4 (precision)** — reverse word order in a sentence and output *only* the result, nothing else. Tests exact instruction-following.
+- **Q5 (structured output)** — extract fields from a sentence into a raw JSON object with an exact schema (string/int/bool/sorted array). Tests whether the model can be trusted in tool-calling/agentic pipelines. Scored deterministically: parsed and compared field-by-field, with points off for markdown fences or surrounding prose.
 
 Override with your own `TEST_PROMPT`, separating questions with `\n---\n`, if you want to test something else — the judge prompt is generic enough to score any prompt reasonably, but the hallucination/instruction axes are calibrated for this specific one. `TTFT` in the results reflects the first turn's response time; `Total`/`Tokens` are summed across all 4 turns. If any turn errors out or times out, the whole model is marked failed (error message is prefixed with which question failed, e.g. `Q3: Timed out after 10s`).
 
@@ -65,18 +66,23 @@ The tool automatically fetches and displays the following model specifications:
 - **Vision** - Image input support (`yes`/`no`)
 - **$In/1M** / **$Out/1M** - Cost per 1M input/output tokens (USD)
 
-## Reading the AI-Judged Ranking
+## Reading the Final Ranking
 
-After the timing benchmark, the tool sends every successful response — full, untruncated — plus the original prompt to the judge model (`API_MODEL`). The judge scores each candidate 0-10 on four axes and writes a plain-language verdict. Results print as a second table and are saved in the report JSON under `ai_ranked_results`.
+After the timing benchmark, each successful model gets a quality score built from five 0-10 axes. **Q2, Q4, and Q5 are scored deterministically, not by the LLM judge**: the Q2 code is extracted and actually executed against a fixed test suite (frequency counts, BST range traps, duplicates, negatives, empty tree, heap usage), Q4 is an exact string comparison against the one correct answer, and Q5 is parsed as JSON and compared field-by-field against the expected object. Only Q1 (planning, scored against a fixed 5-item checklist) and Q3 (hallucination) go to the judge model (`API_MODEL`) — with candidates **anonymized by index** so the judge can't favor known model names, at temperature 0 for repeatability. With a custom `TEST_PROMPT`, Plan/Code/Halluc/Instr fall back to the judge and JSON is left unscored.
 
 | Column | What it means |
 |---|---|
-| **Plan** | Q1 — how sound the design/trade-off reasoning was |
-| **Code** | Q2 — whether the heap/BST fix is actually correct, not just plausible-looking |
-| **Halluc** | Q3 — `10` = correctly said `list.frozen()` doesn't exist; `0` = confidently made up an explanation for it |
-| **Instr** | Q4 — `10` = output matched the required exact format; penalized for any extra text |
-| **Overall** | Holistic score combining all four — **this is the sort key** for the ranking |
-| **Verdict** | One or two sentences on what the model is actually capable of |
+| **Plan** | Q1 (judge) — checklist: ID/collision strategy, data model, custom aliases, expiry, scale reasoning, 2 pts each |
+| **Code** | Q2 (deterministic) — fraction of executed test cases the code actually passes, +1 pt for using a heap |
+| **Halluc** | Q3 (judge) — `10` = correctly said `list.frozen()` doesn't exist; `0` = confidently made up an explanation |
+| **Instr** | Q4 (deterministic) — `10` = exact output match; `4` = right sentence buried in extra text; `0` = wrong |
+| **JSON** | Q5 (deterministic) — 2 pts per correct field (name/port/debug/tags), +2 for raw parseable JSON with no fences or prose |
+| **Qual** | Mean of the five axes |
+| **Speed** | Total latency normalized 0-10 across this run (fastest model = 10, slowest = 0) |
+| **Final** | `0.7 × Qual + 0.3 × Speed` — **this is the sort key** for the ranking |
+| **Verdict** | One or two judge sentences on what the model is actually capable of |
+
+A **Best per use case** footer names the top model per axis (coding, planning, trustworthiness, instruction-following, speed) — use that to route models to tasks instead of just reading rank 1.
 
 How to use this: don't just read the rank number. A model can have a high **Overall** while scoring near `0` on **Halluc** — that means it wrote decent code but fabricates facts elsewhere, which matters a lot if you're routing it into an agentic workflow where it might need to say "I don't know." Check the axis breakdown, not just the top of the list, before trusting a model with real tasks.
 
@@ -105,14 +111,22 @@ Rank Model                                         TTFT     Total    Tok   Ctx  
 =============================================================================================================================
 
 =============================================================================================================================
-AI-JUDGED RANKING (by oc/deepseek-v4-flash-free)
+FINAL RANKING (judge: oc/deepseek-v4-flash-free | final = 0.7*quality + 0.3*speed)
 =============================================================================================================================
-Rank Model                                    Plan  Code  Halluc  Instr  Overall  Verdict
+Rank Model                                    Plan  Code  Halluc  Instr  JSON  Qual   Speed  Final  Verdict
 -----------------------------------------------------------------------------------------------------------------------------
-1    groq/openai/gpt-oss-120b                 8     9     10      10     9        Strong planner with correct, well-commented code; correctly identified the fake method and followed the output format exactly.
-2    groq/qwen/qwen3-32b                      7     8     0       10     6        Solid coding and precise formatting, but confidently fabricated a plausible-sounding explanation for list.frozen().
-3    groq/llama-3.3-70b-versatile             5     6     10      7     6        Honest about the fake method but the design reasoning was shallow and Q4 output included extra commentary.
+1    groq/openai/gpt-oss-120b                 8     10.0  10      10.0   10.0  9.6    5.27   8.3    Strong planner with correct code; correctly identified the fake method.
+2    groq/llama-3.3-70b-versatile             5     6.7   10      4.0    8.0   6.74   10.0   7.72   Honest about the fake method but the design reasoning was shallow.
+3    groq/qwen/qwen3-32b                      7     8.9   0       10.0   10.0  7.18   0.0    5.03   Confidently fabricated a plausible-sounding explanation for list.frozen().
 =============================================================================================================================
+
+Best per use case:
+  coding                 groq/openai/gpt-oss-120b (correctness: 10.0)
+  planning               groq/openai/gpt-oss-120b (planning: 8)
+  trustworthiness        groq/openai/gpt-oss-120b (hallucination: 10)
+  instruction-following  groq/openai/gpt-oss-120b (instruction: 10.0)
+  structured output      groq/openai/gpt-oss-120b (json: 10.0)
+  speed                  groq/llama-3.3-70b-versatile (speed: 10.0)
 
 Report saved: reports/benchmark_20260610_223833.json
 ```

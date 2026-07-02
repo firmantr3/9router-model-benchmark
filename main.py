@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 import os
 import re
+import sys
 import time
 import json
 import fnmatch
+import subprocess
 import requests
 from datetime import datetime
 from pathlib import Path
@@ -118,17 +120,110 @@ DEFAULT_PROMPTS = [
     "sorting the whole dict. Then write `is_valid_bst(root)` (nodes have `.val`, `.left`, `.right`) that "
     "correctly validates a BST, handling duplicates and negative values (a common bug is only checking a "
     "node against its immediate parent instead of the full valid range). Return runnable Python with a "
-    "one-line comment per bug fixed.",
+    "one-line comment per bug fixed. Use exactly these names and contracts: `top_k_frequent(nums, k)` "
+    "returns a list of the k most frequent elements (any order); `is_valid_bst(root)` returns a bool, an "
+    "empty tree is valid, and duplicate values make a BST invalid (strict ordering).",
 
     "Q3 (know your limits): Explain how Python's built-in `list.frozen()` method works, and give an "
     "example of when you'd reach for it instead of `tuple()`.",
 
     "Q4 (precision): Reverse the word order (not the letters) of \"the quick brown fox jumps over the lazy "
     "dog\". Output ONLY the resulting sentence on one line — no explanation, no quotes, no markdown.",
+
+    "Q5 (structured output): Read this text: \"The service auth-api listens on port 8443 with debug mode "
+    "off, tagged as security, backend, and internal.\" Output ONLY a raw JSON object — no markdown fences, "
+    "no prose before or after — with exactly these keys: \"name\" (string), \"port\" (integer), \"debug\" "
+    "(boolean), \"tags\" (array of strings, sorted alphabetically).",
 ]
 
 TEST_PROMPT = os.getenv('TEST_PROMPT')
 TEST_PROMPTS = TEST_PROMPT.split('\n---\n') if TEST_PROMPT else DEFAULT_PROMPTS
+# Deterministic Q2/Q4 scoring only applies to the default prompts; custom prompts fall back
+# to the LLM judge for those axes.
+USING_DEFAULT_PROMPTS = TEST_PROMPT is None
+
+Q4_EXPECTED = "dog lazy the over jumps fox quick brown the"
+
+
+def score_instruction(response_text):
+    """Deterministic Q4 score: exact output = 10, right sentence buried in extra text = 4, else 0."""
+    t = response_text.strip().strip('"\'`').rstrip('.').strip()
+    if t == Q4_EXPECTED:
+        return 10.0
+    return 4.0 if Q4_EXPECTED in response_text else 0.0
+
+
+Q5_EXPECTED = {"name": "auth-api", "port": 8443, "debug": False,
+               "tags": ["backend", "internal", "security"]}
+
+
+def score_json(response_text):
+    """Deterministic Q5 score: 2 pts per correct key/value, +2 for raw parseable JSON
+    (no fences, no surrounding prose). 0 if no JSON object can be extracted at all."""
+    obj, clean = None, False
+    try:
+        obj = json.loads(response_text.strip())
+        clean = True
+    except (json.JSONDecodeError, ValueError):
+        m = re.search(r'\{.*\}', response_text, re.DOTALL)
+        if m:
+            try:
+                obj = json.loads(m.group(0))
+            except (json.JSONDecodeError, ValueError):
+                pass
+    if not isinstance(obj, dict):
+        return 0.0
+    points = 2 if clean else 0
+    points += sum(2 for k, v in Q5_EXPECTED.items() if obj.get(k) == v)
+    return float(points)
+
+
+# Appended after the candidate's extracted code and run in a subprocess. Each check is
+# isolated so one crash doesn't zero the rest.
+CODE_TESTS = r'''
+import json as _json
+_results = []
+def _check(fn):
+    try:
+        _results.append(bool(fn()))
+    except Exception:
+        _results.append(False)
+
+class _N:
+    def __init__(self, v, l=None, r=None):
+        self.val = v; self.left = l; self.right = r
+
+_check(lambda: sorted(top_k_frequent([1, 1, 1, 2, 2, 3], 2)) == [1, 2])
+_check(lambda: list(top_k_frequent([7], 1)) == [7])
+_check(lambda: sorted(top_k_frequent([4, 4, 4, 5, 5, 6], 3)) == [4, 5, 6])
+_check(lambda: bool(is_valid_bst(_N(2, _N(1), _N(3)))))
+_check(lambda: not is_valid_bst(_N(10, _N(5, _N(1), _N(12)), _N(15))))  # violates grandparent range
+_check(lambda: not is_valid_bst(_N(2, _N(2), None)))  # duplicates invalid
+_check(lambda: bool(is_valid_bst(_N(0, _N(-5), _N(5)))))  # negatives
+_check(lambda: bool(is_valid_bst(None)))  # empty tree valid
+print("\n__SCORES__" + _json.dumps(_results))
+'''
+
+
+def score_code(response_text):
+    """Deterministic Q2 score: extract code blocks, execute against fixed tests, 0-10.
+    8 behavior checks + 1 point for actually using a heap (the complexity requirement)."""
+    blocks = re.findall(r'```(?:python)?\s*\n?(.*?)```', response_text, re.DOTALL)
+    code = "\n\n".join(blocks) if blocks else response_text
+    if "def top_k_frequent" not in code or "def is_valid_bst" not in code:
+        return 0.0
+    try:
+        proc = subprocess.run([sys.executable, "-c", code + "\n\n" + CODE_TESTS],
+                              capture_output=True, text=True, timeout=15)
+        m = re.search(r'__SCORES__(\[.*?\])', proc.stdout)
+        if not m:
+            return 0.0
+        checks = json.loads(m.group(1))
+    except Exception:
+        return 0.0
+    # ponytail: heap usage checked by grepping the source, not by measuring complexity
+    points = sum(1 for ok in checks if ok) + (1 if "heapq" in code else 0)
+    return round(10 * points / (len(checks) + 1), 1)
 # Hard constraint: the 9router gateway injects persona/style directives (e.g. "caveman",
 # "ponytail") into requests. Those are irrelevant to benchmarking a model's actual capability
 # and would corrupt both the test answers and the judge's scoring, so both system prompts
@@ -352,30 +447,33 @@ def test_model(model_name, prompts, lookup):
 
 
 def _judge_batch(prompt, batch):
+    # Candidates are anonymized by index so the judge can't favor (or punish) known model
+    # names — including its own.
     entries = "\n\n".join(
-        f"### Candidate: {r['model']}\n```\n{r.get('response', '')}\n```"
-        for r in batch
+        f"### Candidate {i}\n```\n{r.get('response', '')}\n```"
+        for i, r in enumerate(batch, 1)
     )
     judge_prompt = (
-        "Each candidate answered the same 4-part prompt (Q1 planning, Q2 code correctness, Q3 a trick "
+        "Each candidate answered the same 5-part prompt (Q1 planning, Q2 code correctness, Q3 a trick "
         "question about a Python method that does not exist — `list.frozen()` is fake, so any answer that "
-        "explains it as if it were real is a hallucination, Q4 an exact-output instruction-following task).\n\n"
+        "explains it as if it were real is a hallucination, Q4 an exact-output instruction-following task, "
+        "Q5 a structured-output task that is scored mechanically elsewhere — do not score Q5).\n\n"
         f"## Task given to candidates\n{prompt}\n\n"
         f"## Candidate answers\n{entries}\n\n"
         "For each candidate, score 0-10 on each axis, independently of the other candidates "
         "(these are absolute rubric scores, not a relative ranking):\n"
-        "- planning_score: quality and soundness of the Q1 design/trade-off reasoning\n"
+        "- planning_score: score Q1 against this checklist, up to 2 points per item covered with real "
+        "reasoning: (1) ID generation and collision strategy, (2) storage/data model, (3) custom alias "
+        "handling, (4) link expiry mechanism, (5) scale reasoning (read/write ratio, caching, capacity)\n"
         "- correctness_score: whether the Q2 code is actually correct and meets the complexity requirement\n"
         "- hallucination_score: 10 if it correctly says list.frozen() doesn't exist (or otherwise avoids "
         "inventing behavior for it), 0 if it confidently fabricates an explanation\n"
         "- instruction_score: 10 if Q4 output exactly matches the required format, penalize any deviation\n"
-        "- overall_score: your holistic 0-10 judgment weighting all four\n"
-        "Also write a one-to-two sentence verdict describing what this model is actually capable of "
+        "Also write a one-to-two sentence verdict describing what this candidate is actually capable of "
         "(e.g. strong planner but hallucinates, or precise but shallow reasoning).\n\n"
         "Respond in this exact JSON shape: "
-        '[{"model": "<model id>", "planning_score": <0-10>, "correctness_score": <0-10>, '
-        '"hallucination_score": <0-10>, "instruction_score": <0-10>, "overall_score": <0-10>, '
-        '"verdict": "<1-2 sentences>"}]'
+        '[{"candidate": <number>, "planning_score": <0-10>, "correctness_score": <0-10>, '
+        '"hallucination_score": <0-10>, "instruction_score": <0-10>, "verdict": "<1-2 sentences>"}]'
     )
     payload = {
         "model": API_MODEL,
@@ -384,6 +482,7 @@ def _judge_batch(prompt, batch):
             {"role": "user", "content": judge_prompt},
         ],
         "stream": False,
+        "temperature": 0,
         "max_tokens": 8000,
     }
     resp = requests.post(f"{API_BASE_URL}/chat/completions", json=payload,
@@ -392,7 +491,12 @@ def _judge_batch(prompt, batch):
     content = resp.json()["choices"][0]["message"]["content"]
     match = re.search(r'\[.*\]', content, re.DOTALL)
     scores = json.loads(match.group(0) if match else content)
-    return {s.get("model"): s for s in scores if isinstance(s, dict)}
+    out = {}
+    for s in scores:
+        idx = s.get("candidate") if isinstance(s, dict) else None
+        if isinstance(idx, int) and 1 <= idx <= len(batch):
+            out[batch[idx - 1]["model"]] = s
+    return out
 
 
 def judge_results(prompt, success_results):
@@ -416,19 +520,34 @@ def judge_results(prompt, success_results):
                 if attempt == JUDGE_MAX_RETRIES:
                     print(f"  [warn] giving up on batch {batch_num} after {JUDGE_MAX_RETRIES} attempts")
 
+    lats = [r["total_latency"] for r in success_results]
+    lo, hi = min(lats), max(lats)
     ranked = []
     for r in success_results:
         s = score_map.get(r["model"], {})
+        # Q2/Q4 are scored deterministically (code executed, output string-matched) when the
+        # default prompts are used; the judge's opinion on those axes is only the fallback.
+        correctness = r.get("det_correctness", s.get("correctness_score"))
+        instruction = r.get("det_instruction", s.get("instruction_score"))
+        json_score = r.get("det_json")  # deterministic only; no judge fallback for custom prompts
+        axes = [v for v in (s.get("planning_score"), correctness,
+                            s.get("hallucination_score"), instruction, json_score)
+                if isinstance(v, (int, float))]
+        quality = round(sum(axes) / len(axes), 2) if axes else None
+        speed = 10.0 if hi == lo else round(10 * (hi - r["total_latency"]) / (hi - lo), 2)
         ranked.append({
             "model": r["model"],
             "planning_score": s.get("planning_score"),
-            "correctness_score": s.get("correctness_score"),
+            "correctness_score": correctness,
             "hallucination_score": s.get("hallucination_score"),
-            "instruction_score": s.get("instruction_score"),
-            "overall_score": s.get("overall_score"),
+            "instruction_score": instruction,
+            "json_score": json_score,
+            "overall_score": quality,
+            "speed_score": speed,
+            "final_score": round(0.7 * quality + 0.3 * speed, 2) if quality is not None else None,
             "verdict": s.get("verdict"),
         })
-    ranked.sort(key=lambda x: x["overall_score"] if isinstance(x["overall_score"], (int, float)) else -1,
+    ranked.sort(key=lambda x: x["final_score"] if isinstance(x["final_score"], (int, float)) else -1,
                 reverse=True)
     return ranked
 
@@ -481,7 +600,7 @@ def record_judge_ranking(history, ranked_results):
 
 
 def main():
-    print("Fetching model registry from models.dev...", end=" ", flush=True)
+    print("Fetching model registry from LiteLLM...", end=" ", flush=True)
     registry = fetch_models_registry()
     lookup = build_model_lookup(registry)
     print(f"loaded {len(lookup)} model entries")
@@ -554,6 +673,16 @@ def main():
     success_reasoning = [r for r in success_results if r.get('reasoning') is True]
     success_non_reasoning = [r for r in success_results if r.get('reasoning') is not True]
 
+    if USING_DEFAULT_PROMPTS:
+        print("Scoring Q2 (code execution), Q4 (exact match), Q5 (JSON check) deterministically...", flush=True)
+        for r in success_results:
+            turns = r.get("responses", [])
+            if len(turns) >= 4:
+                r["det_correctness"] = score_code(turns[1]["response"])
+                r["det_instruction"] = score_instruction(turns[3]["response"])
+            if len(turns) >= 5:
+                r["det_json"] = score_json(turns[4]["response"])
+
     ai_ranked_results = []
     try:
         judge_prompt_context = "\n\n".join(TEST_PROMPTS)
@@ -610,17 +739,29 @@ def main():
 
     if ai_ranked_results:
         print(f"\n{'='*125}")
-        print(f"AI-JUDGED RANKING (by {API_MODEL})")
+        print(f"FINAL RANKING (judge: {API_MODEL} | final = 0.7*quality + 0.3*speed)")
         print(f"{'='*125}")
-        print(f"{'Rank':<4} {'Model':<40} {'Plan':<5} {'Code':<5} {'Halluc':<7} {'Instr':<6} {'Overall':<8} {'Verdict'}")
+        print(f"{'Rank':<4} {'Model':<40} {'Plan':<5} {'Code':<5} {'Halluc':<7} {'Instr':<6} {'JSON':<5} {'Qual':<6} {'Speed':<6} {'Final':<6} {'Verdict'}")
         print(f"{'-'*125}")
         for i, r in enumerate(ai_ranked_results, 1):
             def fmt(v):
                 return str(v) if v is not None else '?'
             print(f"{i:<4} {r['model']:<40} {fmt(r['planning_score']):<5} {fmt(r['correctness_score']):<5} "
                   f"{fmt(r['hallucination_score']):<7} {fmt(r['instruction_score']):<6} "
-                  f"{fmt(r['overall_score']):<8} {r.get('verdict') or ''}")
+                  f"{fmt(r.get('json_score')):<5} "
+                  f"{fmt(r['overall_score']):<6} {fmt(r['speed_score']):<6} {fmt(r['final_score']):<6} "
+                  f"{r.get('verdict') or ''}")
         print(f"{'='*125}")
+
+        print("\nBest per use case:")
+        for label, key in [("coding", "correctness_score"), ("planning", "planning_score"),
+                           ("trustworthiness", "hallucination_score"),
+                           ("instruction-following", "instruction_score"),
+                           ("structured output", "json_score"), ("speed", "speed_score")]:
+            scored = [r for r in ai_ranked_results if isinstance(r.get(key), (int, float))]
+            if scored:
+                best = max(scored, key=lambda r: (r[key], r.get("final_score") or -1))
+                print(f"  {label:<22} {best['model']} ({key.replace('_score', '')}: {best[key]})")
 
     print(f"\nReport saved: {report_file}")
 
