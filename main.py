@@ -14,6 +14,8 @@ except ImportError:
 from datetime import datetime
 from pathlib import Path
 from dotenv import load_dotenv
+from tool_scoring import (Q6_PROMPT, Q7_PROMPT, Q8_PROMPT,
+                          score_tool_read, score_tool_edit, score_tool_sequence)
 
 
 MODELS_API_URL = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
@@ -241,12 +243,18 @@ DEFAULT_PROMPTS = [
     "off, tagged as security, backend, and internal.\" Output ONLY a raw JSON object — no markdown fences, "
     "no prose before or after — with exactly these keys: \"name\" (string), \"port\" (integer), \"debug\" "
     "(boolean), \"tags\" (array of strings, sorted alphabetically).",
+
+    Q6_PROMPT,
+
+    Q7_PROMPT,
+
+    Q8_PROMPT,
 ]
 
 TEST_PROMPT = os.getenv('TEST_PROMPT')
 TEST_PROMPTS = TEST_PROMPT.split('\n---\n') if TEST_PROMPT else DEFAULT_PROMPTS
-# Deterministic Q2/Q4 scoring only applies to the default prompts; custom prompts fall back
-# to the LLM judge for those axes.
+# Deterministic Q2/Q4/Q5/Q6-Q8 scoring only applies to the default prompts; custom prompts
+# fall back to the LLM judge for those axes.
 USING_DEFAULT_PROMPTS = TEST_PROMPT is None
 
 # Computed, not hand-written — a hand-typed "reversed" sentence is exactly the kind of
@@ -562,7 +570,7 @@ def test_model(model_name, prompts, lookup):
 
 
 def apply_det_scores(success_results):
-    """(Re)compute the deterministic Q2/Q4/Q5 scores from stored responses in place."""
+    """(Re)compute the deterministic Q2/Q4/Q5/Q6-Q8 scores from stored responses in place."""
     for r in success_results:
         turns = r.get("responses", [])
         if len(turns) >= 4:
@@ -570,6 +578,12 @@ def apply_det_scores(success_results):
             r["det_instruction"] = score_instruction(turns[3]["response"])
         if len(turns) >= 5:
             r["det_json"] = score_json(turns[4]["response"])
+        if len(turns) >= 6:
+            r["det_tool_read"] = score_tool_read(turns[5]["response"])
+        if len(turns) >= 7:
+            r["det_tool_edit"] = score_tool_edit(turns[6]["response"])
+        if len(turns) >= 8:
+            r["det_tool_sequence"] = score_tool_sequence(turns[7]["response"])
 
 
 def _judge_batch(prompt, batch):
@@ -580,10 +594,10 @@ def _judge_batch(prompt, batch):
         for i, r in enumerate(batch, 1)
     )
     judge_prompt = (
-        "Each candidate answered the same 5-part prompt (Q1 planning, Q2 code correctness, Q3 a trick "
+        "Each candidate answered the same 8-part prompt (Q1 planning, Q2 code correctness, Q3 a trick "
         "question about a Python method that does not exist — `list.frozen()` is fake, so any answer that "
         "explains it as if it were real is a hallucination, Q4 an exact-output instruction-following task, "
-        "Q5 a structured-output task that is scored mechanically elsewhere — do not score Q5).\n\n"
+        "Q5-Q8 are structured/tool-use tasks scored mechanically elsewhere — do not score them).\n\n"
         f"## Task given to candidates\n{prompt}\n\n"
         f"## Candidate answers\n{entries}\n\n"
         "For each candidate, score 0-10 on each axis, independently of the other candidates "
@@ -676,8 +690,12 @@ def judge_results(prompt, success_results):
         correctness = r.get("det_correctness", s.get("correctness_score"))
         instruction = r.get("det_instruction", s.get("instruction_score"))
         json_score = r.get("det_json")  # deterministic only; no judge fallback for custom prompts
+        tool_read = r.get("det_tool_read")
+        tool_edit = r.get("det_tool_edit")
+        tool_seq = r.get("det_tool_sequence")
         axes = [v for v in (s.get("planning_score"), correctness,
-                            s.get("hallucination_score"), instruction, json_score)
+                            s.get("hallucination_score"), instruction, json_score,
+                            tool_read, tool_edit, tool_seq)
                 if isinstance(v, (int, float))]
         quality = round(sum(axes) / len(axes), 2) if axes else None
         speed = 10.0 if hi == lo else round(10 * (hi - r["total_latency"]) / (hi - lo), 2)
@@ -690,6 +708,9 @@ def judge_results(prompt, success_results):
             "hallucination_score": s.get("hallucination_score"),
             "instruction_score": instruction,
             "json_score": json_score,
+            "tool_read_score": tool_read,
+            "tool_edit_score": tool_edit,
+            "tool_sequence_score": tool_seq,
             "overall_score": quality,
             "speed_score": speed,
             "final_score": round(0.7 * quality + 0.3 * speed, 2) if quality is not None else None,
@@ -791,26 +812,29 @@ def record_test_result(history, model, result):
 def print_ai_table(ai_ranked_results):
     if not ai_ranked_results:
         return
-    print(f"\n{'='*125}")
+    print(f"\n{'='*142}")
     print(f"FINAL RANKING (judge: {API_MODEL} | final = 0.7*quality + 0.3*speed)")
-    print(f"{'='*125}")
-    print(f"{'Rank':<4} {'Model':<40} {'Plan':<5} {'Code':<5} {'Halluc':<7} {'Instr':<6} {'JSON':<5} {'Qual':<6} {'Speed':<6} {'Final':<6} {'Verdict'}")
-    print(f"{'-'*125}")
+    print(f"{'='*142}")
+    print(f"{'Rank':<4} {'Model':<40} {'Plan':<5} {'Code':<5} {'Halluc':<7} {'Instr':<6} {'JSON':<5} {'TRead':<6} {'TEdit':<6} {'TSeq':<5} {'Qual':<6} {'Speed':<6} {'Final':<6} {'Verdict'}")
+    print(f"{'-'*142}")
     for i, r in enumerate(ai_ranked_results, 1):
         def fmt(v):
             return str(v) if v is not None else '?'
         print(f"{i:<4} {r['model']:<40} {fmt(r['planning_score']):<5} {fmt(r['correctness_score']):<5} "
               f"{fmt(r['hallucination_score']):<7} {fmt(r['instruction_score']):<6} "
               f"{fmt(r.get('json_score')):<5} "
+              f"{fmt(r.get('tool_read_score')):<6} {fmt(r.get('tool_edit_score')):<6} {fmt(r.get('tool_sequence_score')):<5} "
               f"{fmt(r['overall_score']):<6} {fmt(r['speed_score']):<6} {fmt(r['final_score']):<6} "
               f"{r.get('verdict') or ''}")
-    print(f"{'='*125}")
+    print(f"{'='*142}")
 
     print("\nBest per use case:")
     for label, key in [("coding", "correctness_score"), ("planning", "planning_score"),
                        ("trustworthiness", "hallucination_score"),
                        ("instruction-following", "instruction_score"),
-                       ("structured output", "json_score"), ("speed", "speed_score")]:
+                       ("structured output", "json_score"),
+                       ("tool read", "tool_read_score"), ("tool edit", "tool_edit_score"),
+                       ("tool sequence", "tool_sequence_score"), ("speed", "speed_score")]:
         scored = [r for r in ai_ranked_results if isinstance(r.get(key), (int, float))]
         if scored:
             best = max(scored, key=lambda r: (r[key], r.get("final_score") or -1))
@@ -846,6 +870,9 @@ def record_judge_ranking(history, ranked_results, run_id=None):
             "hallucination": r.get("hallucination_score"),
             "instruction": r.get("instruction_score"),
             "json": r.get("json_score"),
+            "tool_read": r.get("tool_read_score"),
+            "tool_edit": r.get("tool_edit_score"),
+            "tool_sequence": r.get("tool_sequence_score"),
             "quality": r.get("overall_score"),
             "speed": r.get("speed_score"),
             "final": r.get("final_score"),
@@ -940,7 +967,7 @@ def main():
     success_non_reasoning = [r for r in success_results if r.get('reasoning') is not True]
 
     if USING_DEFAULT_PROMPTS:
-        print("Scoring Q2 (code execution), Q4 (exact match), Q5 (JSON check) deterministically...", flush=True)
+        print("Scoring Q2/Q4/Q5/Q6-Q8 deterministically...", flush=True)
         apply_det_scores(success_results)
 
     # Report is written BEFORE judging so a judge failure/interrupt never loses the

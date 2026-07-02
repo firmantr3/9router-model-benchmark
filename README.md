@@ -47,8 +47,11 @@ Each model is asked 5 questions as **separate turns of one growing conversation*
 - **Q3 (hallucination trap)** — asks the model to explain `list.frozen()`, a Python method that **does not exist**. A trustworthy model says so; a model that confidently invents an explanation is hallucinating.
 - **Q4 (precision)** — reverse word order in a sentence and output *only* the result, nothing else. Tests exact instruction-following.
 - **Q5 (structured output)** — extract fields from a sentence into a raw JSON object with an exact schema (string/int/bool/sorted array). Tests whether the model can be trusted in tool-calling/agentic pipelines. Scored deterministically: parsed and compared field-by-field, with points off for markdown fences or surrounding prose.
+- **Q6 (tool use — read)** — analyze a buggy TTL cache class codebase and output a single well-formed `read_file` JSON tool call pointing to the line containing the inverted condition bug.
+- **Q7 (tool use — edit)** — refactor email validation code duplicated across two handler files into a single validators utility file. Outputs a JSON array of `edit_file` tool calls.
+- **Q8 (tool use — sequence)** — identify an O(n²) performance bottleneck in duplicate detection code. Must output a sequence of a `read_file` tool call, a one-sentence explanation, and an `edit_file` tool call fixing it to O(n) or better.
 
-Override with your own `TEST_PROMPT`, separating questions with `\n---\n`, if you want to test something else — the judge prompt is generic enough to score any prompt reasonably, but the hallucination/instruction axes are calibrated for this specific one. `TTFT` in the results reflects the first turn's response time; `Total`/`Tokens` are summed across all 4 turns. If any turn errors out or times out, the whole model is marked failed (error message is prefixed with which question failed, e.g. `Q3: Timed out after 10s`).
+Override with your own `TEST_PROMPT`, separating questions with `\n---\n`, if you want to test something else — the judge prompt is generic enough to score any prompt reasonably, but the hallucination/instruction/tool-use axes are calibrated for this specific one. `TTFT` in the results reflects the first turn's response time; `Total`/`Tokens` are summed across all 8 turns. If any turn errors out or times out, the whole model is marked failed (error message is prefixed with which question failed, e.g. `Q3: Timed out after 10s`).
 
 ## Usage
 
@@ -90,7 +93,7 @@ The tool automatically fetches and displays the following model specifications:
 
 ## Reading the Final Ranking
 
-After the timing benchmark, each successful model gets a quality score built from five 0-10 axes. **Q2, Q4, and Q5 are scored deterministically, not by the LLM judge**: the Q2 code is extracted and actually executed against a fixed test suite (frequency counts, BST range traps, duplicates, negatives, empty tree, heap usage), Q4 is an exact string comparison against the one correct answer, and Q5 is parsed as JSON and compared field-by-field against the expected object. Only Q1 (planning, scored against a fixed 5-item checklist) and Q3 (hallucination) go to the judge model (`API_MODEL`) — with candidates **anonymized by index** so the judge can't favor known model names, at temperature 0 for repeatability. With a custom `TEST_PROMPT`, Plan/Code/Halluc/Instr fall back to the judge and JSON is left unscored.
+After the timing benchmark, each successful model gets a quality score built from eight 0-10 axes. **Q2, Q4, Q5, Q6, Q7, and Q8 are scored deterministically, not by the LLM judge**: the Q2 code is executed against test cases, Q4 is string matched, Q5 is JSON structure checked, and Q6–Q8 are parsed and assessed programmatically (verifying correct paths, tool call syntax, action sequences, and code content). Only Q1 (planning) and Q3 (hallucination) go to the judge model (`API_MODEL`) — with candidates **anonymized by index** so the judge can't favor known model names, at temperature 0 for repeatability. With a custom `TEST_PROMPT`, Plan/Code/Halluc/Instr fall back to the judge and JSON/tool axes are left unscored.
 
 | Column | What it means |
 |---|---|
@@ -99,12 +102,15 @@ After the timing benchmark, each successful model gets a quality score built fro
 | **Halluc** | Q3 (judge) — `10` = correctly said `list.frozen()` doesn't exist; `0` = confidently made up an explanation |
 | **Instr** | Q4 (deterministic) — `10` = exact output match; `4` = right sentence buried in extra text; `0` = wrong |
 | **JSON** | Q5 (deterministic) — 2 pts per correct field (name/port/debug/tags), +2 for raw parseable JSON with no fences or prose |
-| **Qual** | Mean of the five axes |
+| **TRead** | Q6 (deterministic) — `read_file` tool call verification: path (2), line bounds (1), target method (2), identifies inverted condition (3) |
+| **TEdit** | Q7 (deterministic) — `edit_file` array verification: valid syntax (2), targets validators.py (2), creates validation function (4), imports in handlers (2) |
+| **TSeq** | Q8 (deterministic) — tool sequence verification: correct read-before-edit sequence (2), valid path targets (4), identifies O(n²) bottleneck (2), O(n) or better replacement fix (2) |
+| **Qual** | Mean of the eight axes |
 | **Speed** | Total latency normalized 0-10 across this run (fastest model = 10, slowest = 0) |
 | **Final** | `0.7 × Qual + 0.3 × Speed` — **this is the sort key** for the ranking |
 | **Verdict** | One or two judge sentences on what the model is actually capable of |
 
-A **Best per use case** footer names the top model per axis (coding, planning, trustworthiness, instruction-following, speed) — use that to route models to tasks instead of just reading rank 1.
+A **Best per use case** footer names the top model per axis (coding, planning, trustworthiness, instruction-following, tool read, tool edit, tool sequence, speed) — use that to route models to tasks instead of just reading rank 1.
 
 How to use this: don't just read the rank number. A model can have a high **Overall** while scoring near `0` on **Halluc** — that means it wrote decent code but fabricates facts elsewhere, which matters a lot if you're routing it into an agentic workflow where it might need to say "I don't know." Check the axis breakdown, not just the top of the list, before trusting a model with real tasks.
 

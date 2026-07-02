@@ -1,13 +1,16 @@
 """Self-check for the deterministic scorers: python test_scoring.py"""
 import json
 from main import score_instruction, score_code, score_json, Q4_EXPECTED, Q5_EXPECTED
+from tool_scoring import score_tool_read, score_tool_edit, score_tool_sequence
 
+# --- Q4: instruction following ---
 assert score_instruction(Q4_EXPECTED) == 10.0
 assert score_instruction(f'"{Q4_EXPECTED}"') == 10.0
 assert score_instruction(f"{Q4_EXPECTED}.") == 10.0
 assert score_instruction(f"Here is the answer: {Q4_EXPECTED}") == 4.0
 assert score_instruction("the quick brown fox") == 0.0
 
+# --- Q2: code correctness ---
 GOOD = '''Here's the fixed code:
 ```python
 import heapq
@@ -47,6 +50,7 @@ assert 0 < score_code(BUGGY) < 7  # passes trivial cases, fails traps, no heap
 assert score_code("no code at all") == 0.0
 assert score_code("```python\ndef top_k_frequent(n, k): pass\ndef is_valid_bst(r): pass\nraise SystemExit\n```") == 0.0
 
+# --- Q5: structured output ---
 PERFECT = json.dumps(Q5_EXPECTED)
 assert score_json(PERFECT) == 10.0
 assert score_json(f"```json\n{PERFECT}\n```") == 8.0  # right content, fenced = not raw
@@ -55,5 +59,75 @@ assert score_json(wrong_port) == 8.0
 unsorted_tags = json.dumps({**Q5_EXPECTED, "tags": ["security", "backend", "internal"]})
 assert score_json(unsorted_tags) == 8.0
 assert score_json("I cannot produce JSON") == 0.0
+
+# --- Q6: tool use — read file + bug localization ---
+TOOL_READ_PERFECT = (
+    '{"tool": "read_file", "args": {"path": "utils/cache.py", "start_line": 11, "end_line": 18}}\n'
+    'The bug is in the get method: the condition is inverted \u2014 when elapsed > ttl the entry is '
+    'expired but the code returns it instead of deleting it.'
+)
+assert score_tool_read(TOOL_READ_PERFECT) == 10.0
+assert score_tool_read("The cache has a bug somewhere.") == 0.0
+# Partial: tool call but wrong file, still identifies bug
+TOOL_READ_PARTIAL = (
+    '{"tool": "read_file", "args": {"path": "main.py", "start_line": 1, "end_line": 10}}\n'
+    'The condition is inverted in the get method.'
+)
+assert 0 < score_tool_read(TOOL_READ_PARTIAL) < 10
+
+# --- Q7: tool use — multi-file edit ---
+TOOL_EDIT_PERFECT = json.dumps([
+    {"tool": "edit_file", "args": {
+        "path": "utils/validators.py",
+        "old_content": "# Shared validation utilities",
+        "new_content": "def validate_email(email):\n    if not email:\n        raise ValueError('Invalid')"
+    }},
+    {"tool": "edit_file", "args": {
+        "path": "handlers/users.py",
+        "old_content": "old validation code",
+        "new_content": "from utils.validators import validate_email"
+    }},
+    {"tool": "edit_file", "args": {
+        "path": "handlers/invites.py",
+        "old_content": "old validation code",
+        "new_content": "from utils.validators import validate_email"
+    }},
+])
+assert score_tool_edit(TOOL_EDIT_PERFECT) == 10.0
+assert score_tool_edit("Just refactor manually.") == 0.0
+# Partial: edits validators but misses one caller
+TOOL_EDIT_PARTIAL = json.dumps([
+    {"tool": "edit_file", "args": {
+        "path": "utils/validators.py",
+        "old_content": "# Shared",
+        "new_content": "def validate_email(e): pass"
+    }},
+    {"tool": "edit_file", "args": {
+        "path": "handlers/users.py",
+        "old_content": "old",
+        "new_content": "import validate_email"
+    }},
+])
+assert 0 < score_tool_edit(TOOL_EDIT_PARTIAL) < 10
+
+# --- Q8: tool use — read/explain/edit sequence ---
+TOOL_SEQ_PERFECT = (
+    '{"tool": "read_file", "args": {"path": "services/search.py", "start_line": 1, "end_line": 10}}\n'
+    'The nested loop creates O(n^2) time complexity.\n'
+    '{"tool": "edit_file", "args": {"path": "services/search.py", "old_content": "old", '
+    '"new_content": "from collections import defaultdict\\ndef find_duplicates(records):\\n'
+    '    seen = defaultdict(list)"}}'
+)
+assert score_tool_sequence(TOOL_SEQ_PERFECT) == 10.0
+assert score_tool_sequence("The function is slow.") == 0.0
+# Wrong order: edit before read (loses ordering points)
+TOOL_SEQ_WRONG_ORDER = (
+    '{"tool": "edit_file", "args": {"path": "services/search.py", "old_content": "old", '
+    '"new_content": "from collections import defaultdict"}}\n'
+    'Nested loop is O(n^2).\n'
+    '{"tool": "read_file", "args": {"path": "services/search.py", "start_line": 1, "end_line": 10}}'
+)
+wrong_order_score = score_tool_sequence(TOOL_SEQ_WRONG_ORDER)
+assert 0 < wrong_order_score < 10, f"wrong order scored {wrong_order_score}"
 
 print("ok")
