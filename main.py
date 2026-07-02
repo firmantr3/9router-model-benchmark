@@ -26,27 +26,53 @@ def fetch_models_registry():
         age = time.time() - CACHE_FILE.stat().st_mtime
         if age < CACHE_TTL:
             with open(CACHE_FILE) as f:
-                return json.load(f)
+                try:
+                    return json.load(f)
+                except Exception:
+                    pass
+    
+    litellm_data = {}
     try:
         resp = requests.get(MODELS_API_URL, timeout=15)
         resp.raise_for_status()
-        data = resp.json()
+        litellm_data = resp.json()
+    except Exception as e:
+        print(f"[warn] LiteLLM registry fetch failed: {e}", file=sys.stderr)
+        
+    openrouter_data = []
+    try:
+        resp = requests.get("https://openrouter.ai/api/v1/models", timeout=15)
+        resp.raise_for_status()
+        openrouter_data = resp.json().get("data", [])
+    except Exception as e:
+        print(f"[warn] OpenRouter models fetch failed: {e}", file=sys.stderr)
+        
+    data = {
+        "litellm": litellm_data,
+        "openrouter": openrouter_data
+    }
+    
+    try:
         os.makedirs(CACHE_FILE.parent, exist_ok=True)
         with open(CACHE_FILE, 'w') as f:
-            json.dump(data, f)
-        return data
+            json.dump(data, f, indent=2)
     except Exception as e:
-        import sys
-        print(f"[warn] registry fetch failed: {e}", file=sys.stderr)
-        if CACHE_FILE.exists():
-            with open(CACHE_FILE) as f:
-                return json.load(f)
-        return {}
+        print(f"[warn] failed to save models cache: {e}", file=sys.stderr)
+        
+    return data
 
 
 def build_model_lookup(registry):
     lookup = {}
-    for model_id, meta in registry.items():
+    
+    if "litellm" in registry or "openrouter" in registry:
+        litellm_data = registry.get("litellm", {})
+        openrouter_data = registry.get("openrouter", [])
+    else:
+        litellm_data = registry
+        openrouter_data = []
+
+    for model_id, meta in litellm_data.items():
         if not isinstance(meta, dict) or model_id == "sample_spec":
             continue
         lookup[model_id.lower()] = {
@@ -59,7 +85,52 @@ def build_model_lookup(registry):
             "output_cost": meta.get("output_cost_per_token"),
             "mode": meta.get("mode"),
         }
+
+    for m in openrouter_data:
+        model_id = m.get("id")
+        if not model_id:
+            continue
+        mid_lower = model_id.lower()
+        
+        pricing = m.get("pricing") or {}
+        input_cost = float(pricing.get("prompt", 0)) if pricing.get("prompt") else None
+        output_cost = float(pricing.get("completion", 0)) if pricing.get("completion") else None
+        
+        arch = m.get("architecture") or {}
+        modality = arch.get("modality") or ""
+        
+        existing = lookup.setdefault(mid_lower, {
+            "context_window": None,
+            "max_output_tokens": None,
+            "reasoning": None,
+            "tool_call": None,
+            "vision": None,
+            "input_cost": None,
+            "output_cost": None,
+            "mode": None,
+        })
+        
+        if existing["context_window"] is None:
+            existing["context_window"] = m.get("context_length")
+        if existing["max_output_tokens"] is None:
+            top_provider = m.get("top_provider") or {}
+            existing["max_output_tokens"] = top_provider.get("max_completion_tokens")
+        if existing["reasoning"] is None:
+            reasoning_obj = m.get("reasoning")
+            existing["reasoning"] = bool(reasoning_obj) if reasoning_obj is not None else None
+        if existing["tool_call"] is None:
+            existing["tool_call"] = True
+        if existing["vision"] is None:
+            existing["vision"] = "image" in modality
+        if existing["input_cost"] is None and input_cost is not None:
+            existing["input_cost"] = input_cost
+        if existing["output_cost"] is None and output_cost is not None:
+            existing["output_cost"] = output_cost
+        if existing["mode"] is None:
+            existing["mode"] = "chat"
+            
     return lookup
+
 
 
 def normalize_model_id(model_id):
@@ -68,13 +139,37 @@ def normalize_model_id(model_id):
         r'^groq/',
         r'^nvidia/',
         r'^ocg/',
+        r'^oc/',
         r'^glm-cn/',
         r'^cf/@cf/',
         r'^cf/',
     ]
     for p in prefixes:
         s = re.sub(p, '', s, count=1)
+        
+    suffixes = [
+        r'-thinking$',
+        r'-agentic$',
+        r'-agent$',
+        r'-low$',
+        r'-extra-low$',
+        r'-free$',
+        r'-versatile$',
+        r'-preview$',
+        r'-latest$',
+        r'-online$',
+        r'-chat$',
+        r'-speed$',
+        r'-text$',
+        r'-vision$',
+        r'-instruct$',
+        r'-it$',
+    ]
+    for suf in suffixes:
+        s = re.sub(suf, '', s, flags=re.IGNORECASE)
+        
     return s
+
 
 
 EMPTY_METADATA = {
@@ -97,13 +192,20 @@ def get_model_metadata(model_id, lookup):
         if key in lookup:
             return lookup[key]
 
-    # exact match on the basename (part after the last "/"), so a stripped
-    # alias like "llama-3.3-70b-versatile" can still hit a provider-namespaced
-    # litellm key like "groq/llama-3.3-70b-versatile"
-    nid_base = nid.lower().rsplit("/", 1)[-1]
+    nid_base_normalized = normalize_model_id(nid.lower().rsplit("/", 1)[-1])
+    
     for lookup_id, meta in lookup.items():
-        if lookup_id.rsplit("/", 1)[-1] == nid_base:
+        lookup_base_normalized = normalize_model_id(lookup_id.rsplit("/", 1)[-1])
+        if lookup_base_normalized == nid_base_normalized:
             return meta
+
+    nid_fuzzy = re.sub(r'[^a-z0-9]', '', nid_base_normalized)
+    if nid_fuzzy:
+        for lookup_id, meta in lookup.items():
+            lookup_base_normalized = normalize_model_id(lookup_id.rsplit("/", 1)[-1])
+            lookup_fuzzy = re.sub(r'[^a-z0-9]', '', lookup_base_normalized)
+            if lookup_fuzzy == nid_fuzzy:
+                return meta
 
     return EMPTY_METADATA
 
@@ -256,7 +358,7 @@ JUDGE_SYSTEM_PROMPT = os.getenv(
 )
 TEST_TIMEOUT = int(os.getenv('TEST_TIMEOUT', '10'))
 TEST_DELAY = float(os.getenv('TEST_DELAY', '1'))
-MAX_TOKENS = int(os.getenv('MAX_TOKENS', '2000'))
+MAX_TOKENS = int(os.getenv('MAX_TOKENS', '4000'))
 JUDGE_TIMEOUT = int(os.getenv('JUDGE_TIMEOUT', '120'))
 JUDGE_BATCH_SIZE = int(os.getenv('JUDGE_BATCH_SIZE', '5'))
 JUDGE_MAX_RETRIES = int(os.getenv('JUDGE_MAX_RETRIES', '2'))
@@ -399,7 +501,8 @@ def _stream_turn(model_name, messages):
         latency = time.perf_counter() - start_time
 
         if not response_text.strip():
-            return {"error": "Empty response received"}
+            headers_summary = {k: v for k, v in response.headers.items() if k.lower() in ('content-type', 'connection', 'cf-ray', 'x-request-id', 'x-api-error', 'error')}
+            return {"error": f"Empty response received (Status: {response.status_code}, Headers: {headers_summary})"}
 
         return {"ttft": ttft, "latency": latency, "tokens": tokens, "response": response_text}
 
@@ -548,8 +651,23 @@ def judge_results(prompt, success_results):
                 if attempt == JUDGE_MAX_RETRIES:
                     print(f"  [warn] giving up on batch {batch_num} after {JUDGE_MAX_RETRIES} attempts")
 
-    lats = [r["total_latency"] for r in success_results]
-    lo, hi = min(lats), max(lats)
+    # Calculate lo and hi latencies using all-time history + current runs
+    all_lats = []
+    history = load_history()
+    for m_info in history.get("models", {}).values():
+        for run in m_info.get("runs", []):
+            lat = run.get("total_latency")
+            if isinstance(lat, (int, float)):
+                all_lats.append(lat)
+    
+    # Also add current latencies to ensure new values are accounted for
+    all_lats.extend([r["total_latency"] for r in success_results])
+    
+    if all_lats:
+        lo, hi = min(all_lats), max(all_lats)
+    else:
+        lo, hi = 0.0, 0.0
+
     ranked = []
     for r in success_results:
         s = score_map.get(r["model"], {})
@@ -563,8 +681,10 @@ def judge_results(prompt, success_results):
                 if isinstance(v, (int, float))]
         quality = round(sum(axes) / len(axes), 2) if axes else None
         speed = 10.0 if hi == lo else round(10 * (hi - r["total_latency"]) / (hi - lo), 2)
-        ranked.append({
-            "model": r["model"],
+        
+        # Copy over all metadata fields from benchmark result r (except response/tokens)
+        run_data = {k: v for k, v in r.items() if k not in ("response", "responses", "tokens", "success")}
+        run_data.update({
             "planning_score": s.get("planning_score"),
             "correctness_score": correctness,
             "hallucination_score": s.get("hallucination_score"),
@@ -575,9 +695,12 @@ def judge_results(prompt, success_results):
             "final_score": round(0.7 * quality + 0.3 * speed, 2) if quality is not None else None,
             "verdict": s.get("verdict"),
         })
+        ranked.append(run_data)
+
     ranked.sort(key=lambda x: x["final_score"] if isinstance(x["final_score"], (int, float)) else -1,
                 reverse=True)
     return ranked
+
 
 
 def load_history():
@@ -687,7 +810,7 @@ def record_judge_ranking(history, ranked_results, run_id=None):
         runs = entry.setdefault("runs", [])
         if run_id:  # re-judging the same report replaces its run instead of double-counting
             runs[:] = [x for x in runs if x.get("id") != run_id]
-        runs.append({
+        run_entry = {
             "id": run_id,
             "date": now,
             "planning": r.get("planning_score"),
@@ -698,7 +821,15 @@ def record_judge_ranking(history, ranked_results, run_id=None):
             "quality": r.get("overall_score"),
             "speed": r.get("speed_score"),
             "final": r.get("final_score"),
-        })
+        }
+        for k, v in r.items():
+            if k not in (
+                "model", "planning_score", "correctness_score", "hallucination_score",
+                "instruction_score", "json_score", "overall_score", "speed_score",
+                "final_score", "verdict", "response", "responses", "tokens", "success"
+            ):
+                run_entry[k] = v
+        runs.append(run_entry)
         del runs[:-50]  # ponytail: keep last 50 runs per model, prune-on-write beats a cleanup job
 
 

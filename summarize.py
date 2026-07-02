@@ -23,22 +23,71 @@ AXES = ["planning", "correctness", "hallucination", "instruction", "json",
 
 
 def aggregate(history):
+    registry = m.fetch_models_registry()
+    lookup = m.build_model_lookup(registry)
+    
     rows = []
     for model, e in history.get("models", {}).items():
         runs = e.get("runs", [])
         row = {"model": model, "runs": len(runs),
                "success": e.get("success_count", 0), "fail": e.get("fail_count", 0)}
-        for a in AXES:
+        
+        # Calculate raw averages for quality axes
+        for a in ["planning", "correctness", "hallucination", "instruction", "json"]:
             vals = [r[a] for r in runs if isinstance(r.get(a), (int, float))]
             row[a] = round(sum(vals) / len(vals), 2) if vals else None
-        # pre-"runs" history only stored an overall score; surface it so old data still ranks
+            
+        # Quality score = average of planning, correctness, hallucination, instruction, json
+        quality_vals = [row[k] for k in ["planning", "correctness", "hallucination", "instruction", "json"] if row[k] is not None]
+        row["quality"] = round(sum(quality_vals) / len(quality_vals), 2) if quality_vals else None
+        
         if row["quality"] is None and isinstance(e.get("last_overall_score"), (int, float)):
             row["quality"] = e["last_overall_score"]
+            
+        # Average raw latency
+        lats = [r["total_latency"] for r in runs if isinstance(r.get("total_latency"), (int, float))]
+        row["avg_latency"] = sum(lats) / len(lats) if lats else None
+        
         row["verdict"] = e.get("best_verdict") or e.get("last_verdict") or ""
+        
+        # Fetch model metadata (context window, max output, reasoning capability, pricing)
+        meta = m.get_model_metadata(model, lookup)
+        row["context_window"] = meta.get("context_window")
+        row["max_output_tokens"] = meta.get("max_output_tokens")
+        reasoning = meta.get("reasoning")
+        row["reasoning"] = "yes" if reasoning is True else "no" if reasoning is False else "?"
+        
+        in_cost = meta.get("input_cost")
+        row["input_cost_1M"] = f"${in_cost * 1_000_000:.2f}" if in_cost is not None else "?"
+        
+        out_cost = meta.get("output_cost")
+        row["output_cost_1M"] = f"${out_cost * 1_000_000:.2f}" if out_cost is not None else "?"
+        
         rows.append(row)
+        
+    # Calculate global speed and final scores
+    all_lats = [r["avg_latency"] for r in rows if r["avg_latency"] is not None]
+    if all_lats:
+        lo, hi = min(all_lats), max(all_lats)
+    else:
+        lo, hi = 0.0, 0.0
+        
+    for r in rows:
+        if r["avg_latency"] is not None:
+            r["speed"] = 10.0 if hi == lo else round(10 * (hi - r["avg_latency"]) / (hi - lo), 2)
+        else:
+            r["speed"] = None
+            
+        if r["quality"] is not None and r["speed"] is not None:
+            r["final"] = round(0.7 * r["quality"] + 0.3 * r["speed"], 2)
+        elif r["quality"] is not None:
+            r["final"] = r["quality"]
+        else:
+            r["final"] = None
+            
     rows.sort(key=lambda r: (
         r["final"] if isinstance(r["final"], (int, float))
-        else r["quality"] - 100 if isinstance(r["quality"], (int, float))  # unranked-by-final sink below
+        else r["quality"] - 100 if isinstance(r["quality"], (int, float))
         else -1000
     ), reverse=True)
     return rows
@@ -62,20 +111,20 @@ def print_table(rows):
 
 
 def ai_summary(rows):
-    compact = [{k: r.get(k) for k in ("model", "runs", "success", "fail", *AXES)} for r in rows]
+    compact = [{k: r.get(k) for k in ("model", "runs", "success", "fail", "context_window", "max_output_tokens", "reasoning", "input_cost_1M", "output_cost_1M", *AXES)} for r in rows]
     prompt = (
-        "Below are all-time averaged benchmark scores (0-10 per axis) for LLM models, collected over "
-        "multiple runs. Axes: planning (system design), correctness (code that actually passed executed "
-        "tests), hallucination (10 = honest about a fake API, 0 = fabricated), instruction (exact output "
-        "format), json (structured output), speed (relative latency within each run), final "
-        "(0.7*quality + 0.3*speed). 'runs' = judged runs; 'success'/'fail' = raw benchmark completions.\n\n"
+        "Below are all-time averaged benchmark scores (0-10 per axis) and technical metadata for LLM models, collected over "
+        "multiple runs. Axes: planning (system design), correctness (code that passed executed tests), "
+        "hallucination (10 = honest about a fake API, 0 = fabricated), instruction (exact output format), "
+        "json (structured output), speed (relative latency score 0-10), final (0.7*quality + 0.3*speed). "
+        "Metadata: context_window, max_output_tokens, reasoning capability (yes/no/?), input_cost_1M, output_cost_1M.\n\n"
         f"```json\n{json.dumps(compact, indent=1)}\n```\n\n"
         "Write a concise summary for an engineer choosing models:\n"
         "1. Which model to use for: coding, planning/architecture, agentic/structured-output work, and "
-        "as a fast everyday default — one line each, with the deciding numbers.\n"
-        "2. Models to avoid and why (hallucination, unreliability, low run counts making scores untrustworthy).\n"
+        "as a fast everyday default — one line each, with the deciding numbers/specs.\n"
+        "2. Models to avoid and why (hallucination, high cost, small context window, low run counts making scores untrustworthy).\n"
         "3. Anything surprising in the data.\n"
-        "Base every claim only on the numbers given. Keep it under 300 words."
+        "Base every claim only on the data given. Keep it under 300 words."
     )
     payload = {
         "model": API_SUMMARY_MODEL,
@@ -95,7 +144,13 @@ def ai_summary(rows):
 def export_csv(rows, filename):
     if not rows:
         return
-    fieldnames = ["model", "runs", "success", "fail"] + AXES + ["verdict"]
+    fieldnames = [
+        "model", "runs", "success", "fail",
+        "planning", "correctness", "hallucination", "instruction", "json",
+        "quality", "speed", "final",
+        "context_window", "max_output_tokens", "reasoning",
+        "input_cost_1M", "output_cost_1M", "verdict"
+    ]
     try:
         # Create parent directories if they don't exist
         os.makedirs(os.path.dirname(os.path.abspath(filename)), exist_ok=True)
