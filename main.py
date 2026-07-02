@@ -713,7 +713,27 @@ def load_history():
     return {"models": {}}
 
 
+def migrate_history_structure(history):
+    static_fields = ("context_window", "max_output_tokens", "reasoning", "tool_call", "vision", "input_cost", "output_cost", "mode")
+    for model, entry in history.get("models", {}).items():
+        runs = entry.get("runs", [])
+        if not runs:
+            continue
+            
+        for field in static_fields:
+            if entry.get(field) is None:
+                for run in runs:
+                    if run.get(field) is not None:
+                        entry[field] = run[field]
+                        break
+                        
+        for run in runs:
+            for field in static_fields:
+                run.pop(field, None)
+
+
 def save_history(history, updated_models=None):
+    migrate_history_structure(history)
     os.makedirs(HISTORY_FILE.parent, exist_ok=True)
     mode = "r+" if HISTORY_FILE.exists() else "w+"
     with open(HISTORY_FILE, mode) as f:
@@ -729,6 +749,8 @@ def save_history(history, updated_models=None):
                     disk_history = json.loads(content)
                 except json.JSONDecodeError:
                     pass
+            
+            migrate_history_structure(disk_history)
             
             if updated_models is None:
                 updated_models = set(history.get("models", {}).keys())
@@ -810,6 +832,12 @@ def record_judge_ranking(history, ranked_results, run_id=None):
         runs = entry.setdefault("runs", [])
         if run_id:  # re-judging the same report replaces its run instead of double-counting
             runs[:] = [x for x in runs if x.get("id") != run_id]
+        # Store static model details at upper level
+        static_fields = ("context_window", "max_output_tokens", "reasoning", "tool_call", "vision", "input_cost", "output_cost", "mode")
+        for field in static_fields:
+            if field in r and r[field] is not None:
+                entry[field] = r[field]
+
         run_entry = {
             "id": run_id,
             "date": now,
@@ -821,14 +849,9 @@ def record_judge_ranking(history, ranked_results, run_id=None):
             "quality": r.get("overall_score"),
             "speed": r.get("speed_score"),
             "final": r.get("final_score"),
+            "total_latency": r.get("total_latency"),
+            "ttft": r.get("ttft"),
         }
-        for k, v in r.items():
-            if k not in (
-                "model", "planning_score", "correctness_score", "hallucination_score",
-                "instruction_score", "json_score", "overall_score", "speed_score",
-                "final_score", "verdict", "response", "responses", "tokens", "success"
-            ):
-                run_entry[k] = v
         runs.append(run_entry)
         del runs[:-50]  # ponytail: keep last 50 runs per model, prune-on-write beats a cleanup job
 

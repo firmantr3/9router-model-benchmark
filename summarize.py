@@ -52,15 +52,19 @@ def aggregate(history):
         
         # Fetch model metadata (context window, max output, reasoning capability, pricing)
         meta = m.get_model_metadata(model, lookup)
-        row["context_window"] = meta.get("context_window")
-        row["max_output_tokens"] = meta.get("max_output_tokens")
+        
+        row["context_window"] = meta.get("context_window") or e.get("context_window")
+        row["max_output_tokens"] = meta.get("max_output_tokens") or e.get("max_output_tokens")
+        
         reasoning = meta.get("reasoning")
+        if reasoning is None:
+            reasoning = e.get("reasoning")
         row["reasoning"] = "yes" if reasoning is True else "no" if reasoning is False else "?"
         
-        in_cost = meta.get("input_cost")
+        in_cost = meta.get("input_cost") or e.get("input_cost")
         row["input_cost_1M"] = f"${in_cost * 1_000_000:.2f}" if in_cost is not None else "?"
         
-        out_cost = meta.get("output_cost")
+        out_cost = meta.get("output_cost") or e.get("output_cost")
         row["output_cost_1M"] = f"${out_cost * 1_000_000:.2f}" if out_cost is not None else "?"
         
         rows.append(row)
