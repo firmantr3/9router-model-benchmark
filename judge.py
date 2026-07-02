@@ -35,7 +35,8 @@ def run(path):
 
     history = m.load_history()
     m.record_judge_ranking(history, ranked, run_id=report.get("timestamp"))
-    m.save_history(history)
+    updated_models = {r["model"] for r in ranked}
+    m.save_history(history, updated_models)
 
     m.print_ai_table(ranked)
     if any(r.get("verdict") is None for r in ranked):
