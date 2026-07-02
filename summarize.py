@@ -11,10 +11,12 @@ for a plain-language recommendation of which model to use for what.
 import os
 import sys
 import json
+import csv
+import argparse
 import requests
 import main as m
 
-API_SUMMARY_MODEL = os.getenv('API_SUMMARY_MODEL', 'oc/deepseek-v4-flash-free')
+API_SUMMARY_MODEL = os.getenv('API_SUMMARY_MODEL', 'oc/mimo-v2.5-free')
 
 AXES = ["planning", "correctness", "hallucination", "instruction", "json",
         "quality", "speed", "final"]
@@ -90,20 +92,53 @@ def ai_summary(rows):
     return resp.json()["choices"][0]["message"]["content"]
 
 
-def run(use_ai=True):
+def export_csv(rows, filename):
+    if not rows:
+        return
+    fieldnames = ["model", "runs", "success", "fail"] + AXES + ["verdict"]
+    try:
+        # Create parent directories if they don't exist
+        os.makedirs(os.path.dirname(os.path.abspath(filename)), exist_ok=True)
+        with open(filename, 'w', newline='', encoding='utf-8') as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer.writeheader()
+            for r in rows:
+                row_to_write = {k: r.get(k) for k in fieldnames}
+                writer.writerow(row_to_write)
+        print(f"\nExported benchmark summary to {filename}")
+    except Exception as e:
+        print(f"\nError exporting to CSV: {e}", file=sys.stderr)
+
+
+def run(use_ai=True, csv_path=None):
     history = m.load_history()
     rows = aggregate(history)
     if not rows:
         print(f"No history at {m.HISTORY_FILE} — run the benchmark first.")
         return
     print_table(rows)
+    if csv_path:
+        export_csv(rows, csv_path)
     if use_ai:
+        if not getattr(m, 'API_KEY', None):
+            print("\n[warn] API_KEY is missing or empty. Skipping AI summary. Please check your .env file or environment variables.")
+            return
         print(f"\nAsking {API_SUMMARY_MODEL} for a recommendation...\n")
         try:
             print(ai_summary(rows))
+        except requests.exceptions.HTTPError as e:
+            if e.response is not None and e.response.status_code == 401:
+                print("\n[warn] AI summary failed: API_KEY is missing, invalid, or unauthorized (401 Unauthorized).")
+            else:
+                print(f"\n[warn] AI summary failed ({e}) — table above is still complete.")
         except Exception as e:
-            print(f"[warn] AI summary failed ({e}) — table above is still complete.")
+            print(f"\n[warn] AI summary failed ({e}) — table above is still complete.")
 
 
 if __name__ == "__main__":
-    run(use_ai="--no-ai" not in sys.argv)
+    parser = argparse.ArgumentParser(description="Summarize and rank models from history.")
+    parser.add_argument("--no-ai", action="store_true", help="Disable AI recommendation summary.")
+    parser.add_argument("--csv", nargs="?", const="reports/all-time-summary.csv", type=str, help="Export results to CSV (default: reports/all-time-summary.csv if no path is provided).")
+    args = parser.parse_args()
+
+    run(use_ai=not args.no_ai, csv_path=args.csv)
