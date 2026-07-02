@@ -31,6 +31,8 @@ cp .env.example .env
 - `MAX_TOKENS` — Max output tokens per model response (default: 2000)
 - `MODELS` — Comma-separated model list. Supports wildcards (e.g. `groq/*,code-hard`). If unset, auto-fetches all models from `/v1/models`
 - `EXCLUDE_MODELS` — Comma-separated models to skip (supports wildcards, e.g. `*/gpt-oss-*`)
+- `SKIP_KNOWN_MODELS` — Set to `1` to only test models that have never appeared in `reports/all-time-history.json` (useful after the provider adds new models)
+- `API_SUMMARY_MODEL` — Model used by `summarize.py` for the all-time recommendation (default: `oc/deepseek-v4-flash-free`)
 - `API_MODEL` — Model used as the LLM judge (default: `oc/deepseek-v4-flash-free`), called against the same `API_BASE_URL`
 - `JUDGE_TIMEOUT` — Timeout in seconds per judge call (default: 60)
 - `JUDGE_TEMPERATURE` — Sampling temperature for the judge (default: `0` for repeatable scores). Set to `none` to omit the param entirely for judge models that reject it; a 400 mentioning `temperature` is auto-retried without it either way.
@@ -65,6 +67,15 @@ python judge.py reports/benchmark_YYYYMMDD_HHMMSS.json
 ```
 
 This overwrites `ai_ranked_results` in the report, updates all-time history, and prints the final ranking table. Judge timing out on large batches? Lower `JUDGE_BATCH_SIZE` (fewer transcripts per judge call) or raise `JUDGE_TIMEOUT`.
+
+### All-time summary
+
+Every judged run appends its full per-axis scores to `reports/all-time-history.json` (last 50 runs kept per model; re-judging the same report replaces its entry instead of double-counting). To rank models by their averages across all runs and get an AI recommendation of which model to use for what:
+
+```bash
+python summarize.py           # ranked table + AI recommendation (via API_SUMMARY_MODEL)
+python summarize.py --no-ai   # table only
+```
 
 ## Model Metadata Fields
 

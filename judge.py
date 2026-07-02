@@ -22,6 +22,9 @@ def run(path):
         return
 
     prompt = "\n\n".join(report.get("prompts") or m.TEST_PROMPTS)
+    if report.get("prompts") == m.DEFAULT_PROMPTS:
+        # re-apply deterministic scores so scorer fixes retroactively heal old reports
+        m.apply_det_scores(success)
     print(f"Judging {len(success)} responses with {m.API_MODEL}...", end=" ", flush=True)
     ranked = m.judge_results(prompt, success)
     print("done" if ranked else "skipped")
@@ -31,7 +34,7 @@ def run(path):
         json.dump(report, f, indent=2)
 
     history = m.load_history()
-    m.record_judge_ranking(history, ranked)
+    m.record_judge_ranking(history, ranked, run_id=report.get("timestamp"))
     m.save_history(history)
 
     m.print_ai_table(ranked)

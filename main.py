@@ -142,7 +142,9 @@ TEST_PROMPTS = TEST_PROMPT.split('\n---\n') if TEST_PROMPT else DEFAULT_PROMPTS
 # to the LLM judge for those axes.
 USING_DEFAULT_PROMPTS = TEST_PROMPT is None
 
-Q4_EXPECTED = "dog lazy the over jumps fox quick brown the"
+# Computed, not hand-written — a hand-typed "reversed" sentence is exactly the kind of
+# thing a human gets subtly wrong.
+Q4_EXPECTED = " ".join(reversed("the quick brown fox jumps over the lazy dog".split()))
 
 
 def score_instruction(response_text):
@@ -268,6 +270,8 @@ EXCLUDE_MODELS = [m.strip() for m in EXCLUDE_MODELS.split(',') if m.strip()]
 
 HISTORY_FILE = Path("reports/all-time-history.json")
 SKIP_FAILING_MODEL_THRESHOLD_COUNT = int(os.getenv('SKIP_FAILING_MODEL_THRESHOLD_COUNT', '2'))
+# SKIP_KNOWN_MODELS=1: only test models that have never appeared in all-time history
+SKIP_KNOWN = os.getenv('SKIP_KNOWN_MODELS', '').strip().lower() in ('1', 'true', 'yes')
 
 
 def get_headers():
@@ -449,6 +453,17 @@ def test_model(model_name, prompts, lookup):
     })
 
 
+def apply_det_scores(success_results):
+    """(Re)compute the deterministic Q2/Q4/Q5 scores from stored responses in place."""
+    for r in success_results:
+        turns = r.get("responses", [])
+        if len(turns) >= 4:
+            r["det_correctness"] = score_code(turns[1]["response"])
+            r["det_instruction"] = score_instruction(turns[3]["response"])
+        if len(turns) >= 5:
+            r["det_json"] = score_json(turns[4]["response"])
+
+
 def _judge_batch(prompt, batch):
     # Candidates are anonymized by index so the judge can't favor (or punish) known model
     # names — including its own.
@@ -623,7 +638,8 @@ def print_ai_table(ai_ranked_results):
             print(f"  {label:<22} {best['model']} ({key.replace('_score', '')}: {best[key]})")
 
 
-def record_judge_ranking(history, ranked_results):
+def record_judge_ranking(history, ranked_results, run_id=None):
+    now = datetime.now().isoformat()
     for r in ranked_results:
         score = r.get("overall_score")
         if not isinstance(score, (int, float)):
@@ -634,6 +650,22 @@ def record_judge_ranking(history, ranked_results):
             entry["best_verdict"] = r.get("verdict")
         entry["last_overall_score"] = score
         entry["last_verdict"] = r.get("verdict")
+        runs = entry.setdefault("runs", [])
+        if run_id:  # re-judging the same report replaces its run instead of double-counting
+            runs[:] = [x for x in runs if x.get("id") != run_id]
+        runs.append({
+            "id": run_id,
+            "date": now,
+            "planning": r.get("planning_score"),
+            "correctness": r.get("correctness_score"),
+            "hallucination": r.get("hallucination_score"),
+            "instruction": r.get("instruction_score"),
+            "json": r.get("json_score"),
+            "quality": r.get("overall_score"),
+            "speed": r.get("speed_score"),
+            "final": r.get("final_score"),
+        })
+        del runs[:-50]  # ponytail: keep last 50 runs per model, prune-on-write beats a cleanup job
 
 
 def main():
@@ -665,6 +697,13 @@ def main():
         models = [m for m in models if m not in skipped_models]
         print(f"Skipping {len(skipped_models)} models with >{SKIP_FAILING_MODEL_THRESHOLD_COUNT} prior "
               f"non-timeout failures: {', '.join(skipped_models)}\n")
+
+    if SKIP_KNOWN:
+        known = [m for m in models if m in history["models"]]
+        if known:
+            models = [m for m in models if m not in known]
+            print(f"SKIP_KNOWN_MODELS: skipping {len(known)} models already in all-time history, "
+                  f"{len(models)} new models remaining\n")
 
     print(f"Testing {len(models)} models against {API_BASE_URL}")
     print(f"Prompt: {len(TEST_PROMPTS)} questions, asked as separate turns in one conversation per model\n")
@@ -712,13 +751,7 @@ def main():
 
     if USING_DEFAULT_PROMPTS:
         print("Scoring Q2 (code execution), Q4 (exact match), Q5 (JSON check) deterministically...", flush=True)
-        for r in success_results:
-            turns = r.get("responses", [])
-            if len(turns) >= 4:
-                r["det_correctness"] = score_code(turns[1]["response"])
-                r["det_instruction"] = score_instruction(turns[3]["response"])
-            if len(turns) >= 5:
-                r["det_json"] = score_json(turns[4]["response"])
+        apply_det_scores(success_results)
 
     # Report is written BEFORE judging so a judge failure/interrupt never loses the
     # benchmark data — re-judge any report later with: python judge.py <report_file>
@@ -752,7 +785,7 @@ def main():
         print(f"\n\n[!] Interrupted during judging — continuing without full AI ranking...\n")
 
     if ai_ranked_results:
-        record_judge_ranking(history, ai_ranked_results)
+        record_judge_ranking(history, ai_ranked_results, run_id=timestamp)
         save_history(history)
         report["ai_ranked_results"] = ai_ranked_results
         with open(report_file, 'w') as f:
