@@ -25,25 +25,26 @@ cp .env.example .env
 
 ### Optional
 
-- `TEST_PROMPT` — Prompt to send to each model (default: a 4-part prompt testing planning, code correctness, hallucination resistance, and instruction-following — see [Test Prompt](#test-prompt) below)
-- `TEST_TIMEOUT` — Request timeout in seconds (default: 10)
+- `TEST_PROMPT` — Override the 4 questions asked to each model. Separate questions with `\n---\n`; each becomes its own turn (see [Test Prompt](#test-prompt) below). Default: a 4-part prompt testing planning, code correctness, hallucination resistance, and instruction-following.
+- `TEST_TIMEOUT` — Per-turn request timeout in seconds (default: 10)
 - `TEST_DELAY` — Delay between tests in seconds (default: 1)
 - `MAX_TOKENS` — Max output tokens per model response (default: 2000)
 - `MODELS` — Comma-separated model list. Supports wildcards (e.g. `groq/*,code-hard`). If unset, auto-fetches all models from `/v1/models`
 - `EXCLUDE_MODELS` — Comma-separated models to skip (supports wildcards, e.g. `*/gpt-oss-*`)
 - `API_MODEL` — Model used as the LLM judge (default: `oc/deepseek-v4-flash-free`), called against the same `API_BASE_URL`
-- `JUDGE_TIMEOUT` — Timeout in seconds for the judge call (default: 60)
+- `JUDGE_TIMEOUT` — Timeout in seconds per judge call (default: 60)
+- `JUDGE_BATCH_SIZE` — Max candidates sent to the judge per call (default: 8). Each model is scored independently on absolute rubric criteria, not compared against the others, so splitting into batches when testing many models doesn't lose scoring quality — it just avoids overflowing the judge's context/output limit.
 
 ## Test Prompt
 
-The default prompt asks every model 4 labeled sub-questions in one turn, each targeting a different capability:
+Each model is asked 4 questions as **separate turns of one growing conversation** — not one giant combined prompt. Question 2 is sent only after the model has answered question 1, with that answer appended to the message history first, and so on. This simulates a real agent session (follow-up questions with context, not a single one-shot completion) rather than testing how well a model handles one huge wall of text.
 
 - **Q1 (planning)** — design a URL-shortener's data model and trade-offs, no code. Tests planning/reasoning quality.
 - **Q2 (code correctness)** — fix a buggy `top_k_frequent` (wrong complexity, KeyError) and implement `is_valid_bst` correctly (range-bound check, not just parent comparison). Has an objectively correct answer.
 - **Q3 (hallucination trap)** — asks the model to explain `list.frozen()`, a Python method that **does not exist**. A trustworthy model says so; a model that confidently invents an explanation is hallucinating.
 - **Q4 (precision)** — reverse word order in a sentence and output *only* the result, nothing else. Tests exact instruction-following.
 
-Override with your own `TEST_PROMPT` if you want to test something else — the judge prompt is generic enough to score any prompt reasonably, but the hallucination/instruction axes are calibrated for this specific one.
+Override with your own `TEST_PROMPT`, separating questions with `\n---\n`, if you want to test something else — the judge prompt is generic enough to score any prompt reasonably, but the hallucination/instruction axes are calibrated for this specific one. `TTFT` in the results reflects the first turn's response time; `Total`/`Tokens` are summed across all 4 turns. If any turn errors out or times out, the whole model is marked failed (error message is prefixed with which question failed, e.g. `Q3: Timed out after 10s`).
 
 ## Usage
 
