@@ -19,7 +19,10 @@ import main as m
 API_SUMMARY_MODEL = os.getenv('API_SUMMARY_MODEL', 'oc/mimo-v2.5-free')
 
 AXES = ["planning", "correctness", "hallucination", "instruction", "json",
-        "quality", "speed", "final"]
+        "tool_read", "tool_edit", "tool_sequence", "quality", "speed", "final"]
+
+QUALITY_AXES = ["planning", "correctness", "hallucination", "instruction", "json",
+                "tool_read", "tool_edit", "tool_sequence"]
 
 
 def aggregate(history):
@@ -33,12 +36,12 @@ def aggregate(history):
                "success": e.get("success_count", 0), "fail": e.get("fail_count", 0)}
         
         # Calculate raw averages for quality axes
-        for a in ["planning", "correctness", "hallucination", "instruction", "json"]:
+        for a in QUALITY_AXES:
             vals = [r[a] for r in runs if isinstance(r.get(a), (int, float))]
             row[a] = round(sum(vals) / len(vals), 2) if vals else None
-            
-        # Quality score = average of planning, correctness, hallucination, instruction, json
-        quality_vals = [row[k] for k in ["planning", "correctness", "hallucination", "instruction", "json"] if row[k] is not None]
+
+        # Quality score = average across all scored axes (plan/code/halluc/instr/json/tool read/edit/seq)
+        quality_vals = [row[k] for k in QUALITY_AXES if row[k] is not None]
         row["quality"] = round(sum(quality_vals) / len(quality_vals), 2) if quality_vals else None
         
         if row["quality"] is None and isinstance(e.get("last_overall_score"), (int, float)):
@@ -100,18 +103,19 @@ def aggregate(history):
 def print_table(rows):
     def fmt(v):
         return str(v) if v is not None else '?'
-    print(f"{'='*130}")
+    print(f"{'='*160}")
     print("ALL-TIME RANKING (averages across recorded runs, sorted by avg final)")
-    print(f"{'='*130}")
+    print(f"{'='*160}")
     print(f"{'Rank':<4} {'Model':<40} {'Runs':<5} {'S/F':<7} {'Plan':<5} {'Code':<5} {'Halluc':<7} "
-          f"{'Instr':<6} {'JSON':<5} {'Qual':<6} {'Speed':<6} {'Final':<6} {'Verdict'}")
-    print(f"{'-'*130}")
+          f"{'Instr':<6} {'JSON':<5} {'TRead':<6} {'TEdit':<6} {'TSeq':<5} {'Qual':<6} {'Speed':<6} {'Final':<6} {'Verdict'}")
+    print(f"{'-'*160}")
     for i, r in enumerate(rows, 1):
         print(f"{i:<4} {r['model']:<40} {r['runs']:<5} {str(r['success']) + '/' + str(r['fail']):<7} "
               f"{fmt(r['planning']):<5} {fmt(r['correctness']):<5} {fmt(r['hallucination']):<7} "
-              f"{fmt(r['instruction']):<6} {fmt(r['json']):<5} {fmt(r['quality']):<6} "
+              f"{fmt(r['instruction']):<6} {fmt(r['json']):<5} {fmt(r['tool_read']):<6} "
+              f"{fmt(r['tool_edit']):<6} {fmt(r['tool_sequence']):<5} {fmt(r['quality']):<6} "
               f"{fmt(r['speed']):<6} {fmt(r['final']):<6} {(r['verdict'] or '')[:60]}")
-    print(f"{'='*130}")
+    print(f"{'='*160}")
 
 
 def ai_summary(rows):
@@ -120,7 +124,10 @@ def ai_summary(rows):
         "Below are all-time averaged benchmark scores (0-10 per axis) and technical metadata for LLM models, collected over "
         "multiple runs. Axes: planning (system design), correctness (code that passed executed tests), "
         "hallucination (10 = honest about a fake API, 0 = fabricated), instruction (exact output format), "
-        "json (structured output), speed (relative latency score 0-10), final (0.7*quality + 0.3*speed). "
+        "json (structured output), tool_read (locating a bug via a read_file tool call), "
+        "tool_edit (multi-file refactor via edit_file tool calls), "
+        "tool_sequence (correct read-then-edit tool call ordering), "
+        "speed (relative latency score 0-10), final (0.7*quality + 0.3*speed). "
         "Metadata: context_window, max_output_tokens, reasoning capability (yes/no/?), input_cost_1M, output_cost_1M.\n\n"
         f"```json\n{json.dumps(compact, indent=1)}\n```\n\n"
         "Write a concise summary for an engineer choosing models:\n"
@@ -151,6 +158,7 @@ def export_csv(rows, filename):
     fieldnames = [
         "model", "runs", "success", "fail",
         "planning", "correctness", "hallucination", "instruction", "json",
+        "tool_read", "tool_edit", "tool_sequence",
         "quality", "speed", "final",
         "context_window", "max_output_tokens", "reasoning",
         "input_cost_1M", "output_cost_1M", "verdict"
