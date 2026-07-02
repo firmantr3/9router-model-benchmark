@@ -1,6 +1,6 @@
 # 9router Model Test
 
-CLI tool to benchmark multiple LLM models via OpenAI-compatible API, measuring TTFT (Time To First Token) and overall latency. Automatically fetches model metadata from [models.dev](https://models.dev) including context window, reasoning capabilities, and other specifications.
+CLI tool to benchmark multiple LLM models via OpenAI-compatible API, measuring TTFT (Time To First Token) and overall latency. Automatically fetches model metadata from [LiteLLM's model registry](https://github.com/BerriAI/litellm/blob/main/model_prices_and_context_window.json) including context window, max output tokens, reasoning/vision/tool support, and per-token pricing.
 
 ## Setup
 
@@ -43,14 +43,12 @@ Results are saved to `reports/benchmark_YYYYMMDD_HHMMSS.json` (gitignored).
 
 The tool automatically fetches and displays the following model specifications:
 
-- **Context** - Maximum context window size (tokens the model can process)
-- **Reasoning** - Whether the model supports chain-of-thought reasoning (`yes`/`no`)
-- **Tools** - Function/tool calling support (`yes`/`no`) 
-- **Weights** - Model weights availability (`open` = open source, `prop` = proprietary)
-- **Temp** - Temperature parameter support for controlling randomness (`yes`/`no`)
-- **Know** - Knowledge cutoff date (e.g. `2023-12`)
-- **Name** - Official model display name
-- **Modalities** - Supported input/output types (stored in JSON: `text`, `image`, `video`, etc.)
+- **Ctx** - Maximum input context window size (tokens)
+- **MaxOut** - Maximum output tokens per response
+- **Reason** - Whether the model supports reasoning/chain-of-thought (`yes`/`no`)
+- **Tools** - Function/tool calling support (`yes`/`no`)
+- **Vision** - Image input support (`yes`/`no`)
+- **$In/1M** / **$Out/1M** - Cost per 1M input/output tokens (USD)
 
 ## Example Output
 
