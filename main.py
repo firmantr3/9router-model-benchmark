@@ -458,6 +458,11 @@ JUDGE_SYSTEM_PROMPT = os.getenv(
 )
 TEST_TIMEOUT = int(os.getenv('TEST_TIMEOUT', '10'))
 TEST_DELAY = float(os.getenv('TEST_DELAY', '1'))
+# Retries for transient 429/5xx on a single turn — without this, one rate-limited
+# request discards an otherwise-successful multi-turn conversation (all prior turns
+# for that model get thrown away since a single error fails the whole model).
+TEST_RETRY_MAX = int(os.getenv('TEST_RETRY_MAX', '2'))
+TEST_RETRY_DELAY = float(os.getenv('TEST_RETRY_DELAY', '2'))
 MAX_TOKENS = int(os.getenv('MAX_TOKENS', '4000'))
 JUDGE_TIMEOUT = int(os.getenv('JUDGE_TIMEOUT', '120'))
 JUDGE_BATCH_SIZE = int(os.getenv('JUDGE_BATCH_SIZE', '5'))
@@ -529,7 +534,9 @@ def resolve_models(model_patterns):
 
 def _stream_turn(model_name, messages):
     """Send one turn of a conversation and stream the reply. Returns a dict with
-    either an "error" key, or ttft/latency/tokens/response on success."""
+    either an "error" key, or ttft/latency/tokens/response on success. Retries on
+    transient 429/5xx so a rate limit or upstream hiccup on one turn doesn't discard
+    an otherwise-successful conversation."""
     url = f"{API_BASE_URL}/chat/completions"
     payload = {
         "model": model_name,
@@ -545,8 +552,14 @@ def _stream_turn(model_name, messages):
     response_text = ""
 
     try:
-        response = requests.post(url, json=payload, headers=headers, stream=True,
-                                  timeout=(3.05, TEST_TIMEOUT))
+        for attempt in range(TEST_RETRY_MAX + 1):
+            response = requests.post(url, json=payload, headers=headers, stream=True,
+                                      timeout=(3.05, TEST_TIMEOUT))
+            if response.status_code in (429, 500, 502, 503, 504) and attempt < TEST_RETRY_MAX:
+                response.close()
+                time.sleep(TEST_RETRY_DELAY * (attempt + 1))
+                continue
+            break
         response.raise_for_status()
 
         for line in response.iter_lines():
@@ -678,6 +691,30 @@ def apply_det_scores(success_results):
             r["det_tool_sequence"] = score_tool_sequence(turns[7]["response"])
 
 
+def _extract_json_array(text):
+    """Find the first balanced top-level JSON array in text, tolerating markdown fences
+    or trailing prose the judge wasn't supposed to add. A naive greedy regex from the
+    first `[` to the last `]` in the whole string overshoots into any stray bracket in
+    trailing commentary (e.g. a footnote or markdown link), producing "Extra data" JSON
+    errors — this scans brackets by depth instead so it stops at the real match."""
+    start = text.find('[')
+    while start != -1:
+        depth, i = 0, start
+        while i < len(text):
+            if text[i] == '[':
+                depth += 1
+            elif text[i] == ']':
+                depth -= 1
+                if depth == 0:
+                    try:
+                        return json.loads(text[start:i + 1])
+                    except (json.JSONDecodeError, ValueError):
+                        break
+            i += 1
+        start = text.find('[', start + 1)
+    return json.loads(text)  # nothing balanced parsed — let the real error surface
+
+
 def _judge_batch(prompt, batch):
     # Candidates are anonymized by index so the judge can't favor (or punish) known model
     # names — including its own.
@@ -731,8 +768,10 @@ def _judge_batch(prompt, batch):
                               headers=get_headers(), timeout=JUDGE_TIMEOUT)
     resp.raise_for_status()
     content = resp.json()["choices"][0]["message"]["content"]
-    match = re.search(r'\[.*\]', content, re.DOTALL)
-    scores = json.loads(match.group(0) if match else content)
+    try:
+        scores = _extract_json_array(content)
+    except (json.JSONDecodeError, ValueError) as e:
+        raise ValueError(f"judge response wasn't valid JSON ({e}) — raw response: {content[:1000]!r}") from e
     out = {}
     for s in scores:
         idx = s.get("candidate") if isinstance(s, dict) else None
