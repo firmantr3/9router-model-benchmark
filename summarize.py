@@ -40,11 +40,15 @@ def aggregate(history):
             vals = [r[a] for r in runs if isinstance(r.get(a), (int, float))]
             row[a] = round(sum(vals) / len(vals), 2) if vals else None
 
-        # Quality score = average across all scored axes (plan/code/halluc/instr/json/tool read/edit/seq/agent)
-        quality_vals = [row[k] for k in QUALITY_AXES if row[k] is not None]
-        row["quality"] = round(sum(quality_vals) / len(quality_vals), 2) if quality_vals else None
+        # Quality score requires ALL axes to be present to avoid inflating incomplete runs
+        has_all = all(row[k] is not None for k in QUALITY_AXES)
+        if has_all:
+            row["quality"] = round(sum(row[k] for k in QUALITY_AXES) / len(QUALITY_AXES), 2)
+        else:
+            row["quality"] = None
         
-        if row["quality"] is None and isinstance(e.get("last_overall_score"), (int, float)):
+        # Only fallback to manual scores if the model has zero recorded runs
+        if len(runs) == 0 and isinstance(e.get("last_overall_score"), (int, float)):
             row["quality"] = e["last_overall_score"]
             
         # Average raw latency
