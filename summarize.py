@@ -38,7 +38,8 @@ def aggregate(history):
         # Calculate raw averages for quality axes
         for a in QUALITY_AXES:
             vals = [r[a] for r in runs if isinstance(r.get(a), (int, float))]
-            row[a] = round(sum(vals) / len(vals), 2) if vals else None
+            avg = sum(vals) / len(vals) if vals else None
+            row[a] = round(avg, 2) if avg is not None else None
 
         # Quality score requires ALL axes to be present to avoid inflating incomplete runs
         has_all = all(row[k] is not None for k in QUALITY_AXES)
@@ -122,6 +123,84 @@ def print_table(rows):
     print(f"{'='*160}")
 
 
+def print_recommendations(rows):
+    """Deterministic agent-coding picks for tools like Kilo Code, Claude Code, Cursor.
+
+    Priority for agent coding:
+      1. agent — the only real multi-turn agentic test (explore hidden repo via tools,
+         follow import chains, make exact-match edits, run tests, react to errors)
+      2. correctness == 10 — subtly wrong code ships bugs confidently
+      3. hallucination == 10 — fabricated APIs waste turns and break workflows
+      4. tool_edit + tool_sequence — where agent coding spends most of its time
+      5. tool_read — formatting test, least important; many top agent scorers get 8 here
+
+    tool_read/tool_edit/tool_sequence are single-shot formatting tests (Q6-Q8), not
+    multi-turn agentic capability — the agent score (Q9) is the real discriminator.
+    """
+    def num(r, key):
+        v = r.get(key)
+        return v if isinstance(v, (int, float)) else -1
+
+    # Tier 1: fully qualified — strong agentic AND correct AND honest
+    tier1 = [r for r in rows
+             if num(r, "agent") >= 8
+             and num(r, "correctness") == 10
+             and num(r, "hallucination") == 10]
+
+    # Tier 2: strong agentic but has a correctness or hallucination gap — investigate
+    tier2 = [r for r in rows
+             if r not in tier1
+             and num(r, "agent") >= 8
+             and (num(r, "correctness") < 10 or num(r, "hallucination") < 10)]
+
+    def _cost_num(r):
+        c = r.get("input_cost_1M", "?")
+        if isinstance(c, str) and c.startswith("$"):
+            try:
+                return float(c[1:])
+            except ValueError:
+                pass
+        return float("inf")
+
+    def _line(r, n):
+        ctx = r.get("context_window") or "?"
+        return (f"  {n}. {r['model']:<40} agent={num(r,'agent'):.0f} code={num(r,'correctness'):.0f} "
+                f"halluc={num(r,'hallucination'):.0f} final={r.get('final','?')} "
+                f"speed={r.get('speed','?')} ctx={ctx} in={r.get('input_cost_1M','?')}")
+
+    print(f"\n{'='*120}")
+    print("AGENT CODING PICKS (deterministic — for Kilo Code, Claude Code, Cursor, etc.)")
+    print(f"{'='*120}")
+    print("Priority: agent (multi-turn agentic) > correctness=10 > hallucination=10 >> tool_* (single-shot formatting only)")
+    print(f"{'-'*120}")
+
+    if tier1:
+        print("\n✓ RECOMMENDED (agent≥8, correctness=10, hallucination=10):")
+        for i, r in enumerate(tier1[:12], 1):
+            print(_line(r, i))
+        cheapest = min(tier1, key=_cost_num) if len(tier1) > 1 else None
+        if cheapest and _cost_num(cheapest) < float("inf"):
+            print(f"\n  💰 Best value among qualified: {cheapest['model']} "
+                  f"(input ${_cost_num(cheapest):.2f}/1M tokens)")
+    else:
+        print("\n  No models fully qualify (agent≥8 AND correctness=10 AND hallucination=10).")
+
+    if tier2:
+        print("\n⚠ STRONG AGENT BUT HAS A GAP (investigate before trusting):")
+        for i, r in enumerate(tier2[:6], 1):
+            gaps = []
+            if num(r, "correctness") < 10:
+                gaps.append(f"correctness={num(r,'correctness'):.0f}")
+            if num(r, "hallucination") < 10:
+                gaps.append(f"hallucination={num(r,'hallucination'):.0f}")
+            print(f"{_line(r, i)}  ← gap: {', '.join(gaps)}")
+
+    if not tier1 and not tier2:
+        print("  No models with agent≥8 found. Broaden criteria or run more benchmarks.")
+
+    print(f"\n{'='*120}")
+
+
 def ai_summary(rows):
     compact = [{k: r.get(k) for k in ("model", "runs", "success", "fail", "context_window", "max_output_tokens", "reasoning", "input_cost_1M", "output_cost_1M", *AXES)} for r in rows]
     prompt = (
@@ -135,11 +214,17 @@ def ai_summary(rows):
         "find and fix two planted bugs, verify with tests — the strongest signal for agentic coding), "
         "speed (relative latency score 0-10), final (0.7*quality + 0.3*speed). "
         "Metadata: context_window, max_output_tokens, reasoning capability (yes/no/?), input_cost_1M, output_cost_1M.\n\n"
+        "IMPORTANT priority for agent coding tools (Kilo Code, Claude Code, Cursor): "
+        "agent score is THE key discriminator — it's the only multi-turn agentic test. "
+        "correctness must be 10 (subtly wrong code ships bugs). hallucination must be 10 (fabricated APIs break workflows). "
+        "tool_read/tool_edit/tool_sequence are single-shot formatting tests (Q6-Q8), NOT agentic capability — "
+        "tool_read=10 is NOT required; many top agent scorers get 8 there.\n\n"
         f"```json\n{json.dumps(compact, indent=1)}\n```\n\n"
         "Write a concise summary for an engineer choosing models:\n"
-        "1. Which model to use for: coding, planning/architecture, agentic/structured-output work, and "
-        "as a fast everyday default — one line each, with the deciding numbers/specs.\n"
-        "2. Models to avoid and why (hallucination, high cost, small context window, low run counts making scores untrustworthy).\n"
+        "1. Which model to use for: agentic coding (priority: agent≥8, correctness=10, hallucination=10), "
+        "planning/architecture, structured output, and as a fast everyday default — one line each, with the deciding numbers/specs.\n"
+        "2. Models to avoid and why (hallucination, high cost, small context window, low run counts making scores untrustworthy, "
+        "or high final but correctness=0 / hallucination<10).\n"
         "3. Anything surprising in the data.\n"
         "Base every claim only on the data given. Keep it under 300 words."
     )
@@ -190,6 +275,7 @@ def run(use_ai=True, csv_path=None):
         print(f"No history at {m.HISTORY_FILE} — run the benchmark first.")
         return
     print_table(rows)
+    print_recommendations(rows)
     if csv_path:
         export_csv(rows, csv_path)
     if use_ai:

@@ -1100,11 +1100,19 @@ def main():
     history = load_history()
     updated_models = set()
     models = [m.strip() for m in models]
-    skipped_models = [m for m in models if should_skip_model(history, m)]
-    if skipped_models:
-        models = [m for m in models if m not in skipped_models]
-        print(f"Skipping {len(skipped_models)} models with >{SKIP_FAILING_MODEL_THRESHOLD_COUNT} prior "
-              f"non-timeout failures: {', '.join(skipped_models)}\n")
+    
+    only_retry_failed = "--only-retry-failed" in sys.argv
+    skipped_models = []
+    if only_retry_failed:
+        failed_models = [m for m in models if history["models"].get(m, {}).get("fail_count", 0) > 0 and history["models"].get(m, {}).get("success_count", 0) == 0]
+        models = failed_models
+        print(f"--only-retry-failed: retrying {len(models)} models that failed and never succeeded (bypassing threshold limit)\n")
+    else:
+        skipped_models = [m for m in models if should_skip_model(history, m)]
+        if skipped_models:
+            models = [m for m in models if m not in skipped_models]
+            print(f"Skipping {len(skipped_models)} models with >{SKIP_FAILING_MODEL_THRESHOLD_COUNT} prior "
+                  f"non-timeout failures: {', '.join(skipped_models)}\n")
 
     if SKIP_KNOWN:
         known = [m for m in models if m in history["models"]]
@@ -1151,9 +1159,20 @@ def main():
         r.get('ttft') if r.get('ttft') is not None else float('inf')
     ))
 
+    # Persist history immediately so a crash during scoring or report construction
+    # never loses the success/fail counts (record_test_result already updated the
+    # in-memory dict per model inside the loop).
+    save_history(history, updated_models)
+
     os.makedirs('reports', exist_ok=True)
     timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
     report_file = f"reports/benchmark_{timestamp}.json"
+
+    # Write raw results before any processing (det scoring, report dict construction)
+    # so the full model responses survive even if that code crashes — re-judge or
+    # re-score from the saved file later.
+    with open(report_file, 'w') as f:
+        json.dump({"timestamp": timestamp, "results": results}, f, indent=2)
 
     success_results = [r for r in results if r['success']]
     failed_results = [r for r in results if not r['success']]
@@ -1184,7 +1203,6 @@ def main():
     }
     with open(report_file, 'w') as f:
         json.dump(report, f, indent=2)
-    save_history(history, updated_models)
     print(f"Report saved: {report_file} (judge pending)\n")
 
     ai_ranked_results = []
