@@ -2,7 +2,9 @@
 import json
 from main import score_instruction, score_code, score_json, Q4_EXPECTED, Q5_EXPECTED
 from tool_scoring import score_tool_read, score_tool_edit, score_tool_sequence
-from agent_task import score_agent_transcript
+from agent_task import score_agent_transcript, build_staged, q9_succeeded, new_vfs
+from agent_commit import _new_commit_ctx, score_commit_message
+from agent_tools import ToolContext, execute_tool
 
 # --- Q4: instruction following (word-order reversal + per-word letter reversal) ---
 assert score_instruction(Q4_EXPECTED) == 10.0
@@ -202,5 +204,72 @@ AGENT_RECOVERY = [
     _call(tool="done", args={"summary": "truncation + absolute discount"}),
 ]
 assert score_agent_transcript(AGENT_RECOVERY) == 10.0
+
+# --- Q9→Q10 continuity: staged diff comes from Q9's real edits, Q10 skipped on Q9 fail ---
+# Pristine repo = unsolved → Q9 not succeeded, nothing staged.
+assert not q9_succeeded(new_vfs())
+assert build_staged(new_vfs()) == {}
+
+# A solved repo: apply both canonical fixes, then the staged diff must mirror them and
+# the Q10 context built from it must surface those exact changes via git_staged/git_diff.
+_SOLVED = new_vfs()
+_SOLVED["app/money.py"] = _SOLVED["app/money.py"].replace(
+    "return int(amount * 100) / 100.0", "return round(amount, 2)")
+_SOLVED["app/pricing.py"] = _SOLVED["app/pricing.py"].replace(
+    "return subtotal - discount_pct", "return subtotal * (1 - discount_pct / 100)")
+assert q9_succeeded(_SOLVED)
+staged = build_staged(_SOLVED)
+assert set(staged) == {"app/money.py", "app/pricing.py"}
+assert "return round(amount, 2)" in staged["app/money.py"]["new"]
+assert "return round(amount, 2)" not in staged["app/money.py"]["old"]
+
+# Q10 context built from Q9's staged diff reflects those edits, not the canned _STAGED.
+ctx = _new_commit_ctx(staged=staged)
+assert set(ctx.staged) == {"app/money.py", "app/pricing.py"}
+assert "return round(amount, 2)" in ctx.files["app/money.py"]
+
+# A repo edited but still failing (only the decoy legacy file touched) → Q9 not solved
+# → Q10 would be skipped (no staged path into the live import chain).
+_DECOY = new_vfs()
+_DECOY["app/legacy_money.py"] = _DECOY["app/legacy_money.py"].replace(
+    "return int(amount * 100) / 100.0", "return round(amount, 2)")
+assert not q9_succeeded(_DECOY)
+
+# --- bash git routing: `git ...` via bash forwards to in-memory handlers, no process ---
+# Build a context with real staged changes so git_diff/status have something to show.
+_STAGED_DIFF = {"app/money.py": {"old": "return int(amount * 100) / 100.0\n",
+                                 "new": "return round(amount, 2)\n"}}
+_gitctx = ToolContext(files={"app/money.py": _STAGED_DIFF["app/money.py"]["new"]})
+_gitctx.staged = _STAGED_DIFF
+
+def _bash_ok(resp):
+    d, fin, label = resp
+    return json.loads(d), fin, label
+
+# `git diff` via bash → same payload as the dedicated git_diff tool
+d1, _, l1 = _bash_ok(execute_tool(_call(tool="bash", args={"command": "git diff"}), _gitctx))
+d2, _, l2 = _bash_ok(execute_tool(_call(tool="git_diff", args={}), _gitctx))
+assert d1 == d2 and "return round(amount, 2)" in d1["diff"], (l1, l2)
+
+# `git status` via bash routes through too
+d, _, _ = _bash_ok(execute_tool(_call(tool="bash", args={"command": "git status"}), _gitctx))
+assert d["staged"] == ["app/money.py"]
+
+# sudo/env wrappers still get routed
+d, _, _ = _bash_ok(execute_tool(_call(tool="bash", args={"command": "sudo git diff --cached"}), _gitctx))
+assert "return round(amount, 2)" in d["diff"]
+
+# `git commit -m "..."` via bash finishes the session (same as git_commit)
+d, fin, _ = _bash_ok(execute_tool(
+    _call(tool="bash", args={"command": 'git commit -m "fix: round cents properly"'}), _gitctx))
+assert fin is True and d["commit_message"] == "fix: round cents properly"
+
+# Unknown git subcommand is intercepted (no process), nudges to dedicated tools
+d, _, _ = _bash_ok(execute_tool(_call(tool="bash", args={"command": "git bisect start"}), _gitctx))
+assert d["ok"] is False and "git_status" in d["error"]
+
+# Non-git bash still falls through to real execution
+d, _, _ = _bash_ok(execute_tool(_call(tool="bash", args={"command": "echo hello"}), _gitctx))
+assert d["ok"] is True and "hello" in d["stdout"]
 
 print("ok")

@@ -19,10 +19,13 @@ import main as m
 API_SUMMARY_MODEL = os.getenv('API_SUMMARY_MODEL', 'oc/mimo-v2.5-free')
 
 AXES = ["planning", "correctness", "hallucination", "instruction", "json",
-        "tool_read", "tool_edit", "tool_sequence", "agent", "quality", "speed", "final"]
+        "tool_read", "tool_edit", "tool_sequence", "agent", "commit", "quality", "speed", "final"]
 
 QUALITY_AXES = ["planning", "correctness", "hallucination", "instruction", "json",
                 "tool_read", "tool_edit", "tool_sequence", "agent"]
+# commit is a newer optional axis — included in quality when available,
+# but not required so existing records with 9 axes remain valid.
+_OPTIONAL_AXES = ["commit"]
 
 # Role -> (axis, weight). Weights reflect which benchmark axes actually matter for that
 # agent's job, not a generic "highest final". hallucination is weighted wherever a
@@ -54,16 +57,18 @@ def aggregate(history):
         row = {"model": model, "runs": len(runs),
                "success": e.get("success_count", 0), "fail": e.get("fail_count", 0)}
         
-        # Calculate raw averages for quality axes
-        for a in QUALITY_AXES:
+        # Calculate raw averages for quality axes (core + optional)
+        all_quality_axes = QUALITY_AXES + _OPTIONAL_AXES
+        for a in all_quality_axes:
             vals = [r[a] for r in runs if isinstance(r.get(a), (int, float))]
             avg = sum(vals) / len(vals) if vals else None
             row[a] = round(avg, 2) if avg is not None else None
 
-        # Quality score requires ALL axes to be present to avoid inflating incomplete runs
+        # Quality score requires at least core axes; optional axes boost/penalise when present
         has_all = all(row[k] is not None for k in QUALITY_AXES)
         if has_all:
-            row["quality"] = round(sum(row[k] for k in QUALITY_AXES) / len(QUALITY_AXES), 2)
+            used = QUALITY_AXES + [a for a in _OPTIONAL_AXES if row.get(a) is not None]
+            row["quality"] = round(sum(row[k] for k in used) / len(used), 2)
         else:
             row["quality"] = None
         
@@ -127,19 +132,19 @@ def aggregate(history):
 def print_table(rows):
     def fmt(v):
         return str(v) if v is not None else '?'
-    print(f"{'='*160}")
+    print(f"{'='*168}")
     print("ALL-TIME RANKING (averages across recorded runs, sorted by avg final)")
-    print(f"{'='*160}")
+    print(f"{'='*168}")
     print(f"{'Rank':<4} {'Model':<40} {'Runs':<5} {'S/F':<7} {'Plan':<5} {'Code':<5} {'Halluc':<7} "
-          f"{'Instr':<6} {'JSON':<5} {'TRead':<6} {'TEdit':<6} {'TSeq':<5} {'Agent':<6} {'Qual':<6} {'Speed':<6} {'Final':<6} {'Verdict'}")
-    print(f"{'-'*160}")
+          f"{'Instr':<6} {'JSON':<5} {'TRead':<6} {'TEdit':<6} {'TSeq':<5} {'Agent':<6} {'Commit':<7} {'Qual':<6} {'Speed':<6} {'Final':<6} {'Verdict'}")
+    print(f"{'-'*168}")
     for i, r in enumerate(rows, 1):
         print(f"{i:<4} {r['model']:<40} {r['runs']:<5} {str(r['success']) + '/' + str(r['fail']):<7} "
               f"{fmt(r['planning']):<5} {fmt(r['correctness']):<5} {fmt(r['hallucination']):<7} "
               f"{fmt(r['instruction']):<6} {fmt(r['json']):<5} {fmt(r['tool_read']):<6} "
-              f"{fmt(r['tool_edit']):<6} {fmt(r['tool_sequence']):<5} {fmt(r['agent']):<6} {fmt(r['quality']):<6} "
+              f"{fmt(r['tool_edit']):<6} {fmt(r['tool_sequence']):<5} {fmt(r['agent']):<6} {fmt(r.get('commit')):<7} {fmt(r['quality']):<6} "
               f"{fmt(r['speed']):<6} {fmt(r['final']):<6} {(r['verdict'] or '')[:60]}")
-    print(f"{'='*160}")
+    print(f"{'='*168}")
 
 
 def print_recommendations(rows):

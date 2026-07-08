@@ -17,7 +17,11 @@ from dotenv import load_dotenv
 from tool_scoring import (Q6_PROMPT, Q7_PROMPT, Q8_PROMPT,
                           score_tool_read, score_tool_edit, score_tool_sequence)
 from agent_task import (AGENT_PROMPT, AGENT_TURN_LIMIT, new_vfs,
-                        handle_model_message, score_agent_transcript)
+                        handle_model_message, score_agent_transcript,
+                        build_staged, q9_succeeded)
+from agent_commit import (run_commit_loop, score_commit_message,
+                          COMMIT_TURN_LIMIT)
+from agent_tools import ALL_TOOL_SCHEMAS
 
 
 MODELS_API_URL = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
@@ -327,6 +331,9 @@ def score_json(response_text):
     return round(min(points, 10.0), 1)
 
 
+    return round(min(points, 10.0), 1)
+
+
 # Appended after the candidate's extracted code and run in a subprocess. Each check is
 # isolated so one crash doesn't zero the rest. Beyond the fixed example cases, this also
 # runs randomized property tests (seeded, so fully deterministic) against independent
@@ -544,17 +551,100 @@ def resolve_models(model_patterns):
     return matched
 
 
+# ---------------------------------------------------------------------------
+# API call logging — every request/response recorded as structured entries
+# with full pretty-printed JSON bodies.
+# ---------------------------------------------------------------------------
+_API_LOG_FILE = None
+
+
+def _ensure_log_file():
+    """Lazily create the per-run log file; shared by API and tool logging so every
+    request, response, and tool execution lands in one chronological stream."""
+    global _API_LOG_FILE
+    if _API_LOG_FILE is None:
+        log_dir = Path("logs")
+        log_dir.mkdir(exist_ok=True)
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        _API_LOG_FILE = log_dir / f"api_{ts}.log"
+    return _API_LOG_FILE
+
+
+def _log_api_call(model_name, payload, response_data, latency, error=None, status_code=None):
+    _ensure_log_file()
+
+    from datetime import timezone
+    now_iso = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    status = "✗ " + (error or "error") if error else f"✓ {status_code}" if status_code else "✓"
+    response_body = response_data if isinstance(response_data, str) else str(response_data)
+
+    # Build the request JSON with sanitised messages (strip system prompt for brevity
+    # but keep full user/assistant turns).
+    log_payload = dict(payload)
+    log_payload.pop("stream", None)  # noise
+    # Truncate each message content to avoid multi-megabyte logs
+    if "messages" in log_payload:
+        log_payload["messages"] = [
+            {"role": m["role"],
+             "content": (m["content"][:2000] + "…[truncated]") if isinstance(m.get("content"), str) and len(m["content"]) > 2000 else m["content"]}
+            for m in log_payload["messages"]
+        ]
+    request_json = json.dumps(log_payload, indent=2, ensure_ascii=False)
+
+    lines = [
+        f"=== [{now_iso}] POST /v1/chat/completions ===",
+        f"Model: {model_name} | Latency: {latency:.3f}s | Status: {status}",
+        "",
+        "Request JSON:",
+        request_json,
+        "",
+        "Response:",
+        response_body,
+        "",
+    ]
+    with open(_API_LOG_FILE, "a") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+def _log_tool_call(model_name, tool_input, result_json, finished, label):
+    """Append one tool-execution entry (input + output) to the shared log. The stream
+    reads: API request → API response (model tool message) → tool execution result,
+    so every Q9/Q10 tool call's input and output is inspectable for debugging."""
+    log_file = _ensure_log_file()
+    from datetime import timezone
+    now_iso = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    lines = [
+        f"=== [{now_iso}] TOOL EXECUTION ===",
+        f"Model: {model_name} | Label: {label} | Finished: {finished}",
+        "",
+        "Tool Input (model message):",
+        tool_input,
+        "",
+        "Tool Output (result):",
+        result_json,
+        "",
+    ]
+    with open(log_file, "a") as f:
+        f.write("\n".join(lines) + "\n")
+
+
 def _stream_turn(model_name, messages):
     """Send one turn of a conversation and stream the reply. Returns a dict with
     either an "error" key, or ttft/latency/tokens/response on success. Retries on
     transient 429/5xx so a rate limit or upstream hiccup on one turn doesn't discard
-    an otherwise-successful conversation."""
+    an otherwise-successful conversation.
+    The payload always includes ALL_TOOL_SCHEMAS so the model sees the same toolset
+    on every call. Native ``tool_calls`` in SSE deltas are accumulated and
+    reconstructed into the same ``{"tool": ..., "args": ...}`` text format that
+    ``_extract_tool_calls`` expects.
+    Every call is logged to logs/api_*.log."""
     url = f"{API_BASE_URL}/chat/completions"
     payload = {
         "model": model_name,
         "messages": messages,
         "stream": True,
-        "max_tokens": MAX_TOKENS
+        "max_tokens": MAX_TOKENS,
+        "tools": ALL_TOOL_SCHEMAS,
     }
     headers = get_headers()
 
@@ -562,6 +652,9 @@ def _stream_turn(model_name, messages):
     ttft = None
     tokens = 0
     response_text = ""
+    # Track native tool_calls from SSE deltas
+    tool_call_acc = {}  # index -> {"name": ..., "args": ...}
+    result = None
 
     try:
         for attempt in range(TEST_RETRY_MAX + 1):
@@ -577,7 +670,8 @@ def _stream_turn(model_name, messages):
         for line in response.iter_lines():
             if time.perf_counter() - start_time > TEST_TIMEOUT:
                 response.close()
-                return {"error": f"Timed out after {TEST_TIMEOUT}s"}
+                result = {"error": f"Timed out after {TEST_TIMEOUT}s"}
+                break
 
             if not line:
                 continue
@@ -594,9 +688,11 @@ def _stream_turn(model_name, messages):
                         err_detail = data['error']
                         err_msg = err_detail.get('message') if isinstance(err_detail, dict) else str(err_detail)
                         response.close()
-                        return {"error": f"API Error: {err_msg}"}
+                        result = {"error": f"API Error: {err_msg}"}
+                        break
                 except json.JSONDecodeError:
                     pass
+                continue
 
             if line_str.startswith('data: '):
                 data_str = line_str[6:].strip()
@@ -609,10 +705,27 @@ def _stream_turn(model_name, messages):
                         err_detail = data['error']
                         err_msg = err_detail.get('message') if isinstance(err_detail, dict) else str(err_detail)
                         response.close()
-                        return {"error": f"API Error: {err_msg}"}
+                        result = {"error": f"API Error: {err_msg}"}
+                        break
 
                     if isinstance(data, dict) and 'choices' in data and len(data['choices']) > 0:
                         delta = data['choices'][0].get('delta') or {}
+                        # Handle native tool_calls (streaming function calling)
+                        tc_list = delta.get('tool_calls')
+                        if tc_list:
+                            for tc in tc_list:
+                                idx = tc.get('index', 0)
+                                if idx not in tool_call_acc:
+                                    tool_call_acc[idx] = {"name": "", "args": ""}
+                                fn = tc.get('function', {})
+                                if fn.get('name'):
+                                    tool_call_acc[idx]["name"] = fn["name"]
+                                if fn.get('arguments'):
+                                    tool_call_acc[idx]["args"] += fn["arguments"]
+                            if ttft is None:
+                                ttft = time.perf_counter() - start_time
+                            tokens += 1
+                            continue
                         content = delta.get('content') or delta.get('text')
                         if content is not None and content != '':
                             if ttft is None:
@@ -622,26 +735,55 @@ def _stream_turn(model_name, messages):
                 except json.JSONDecodeError:
                     continue
 
-        response.close()
-        latency = time.perf_counter() - start_time
+        if result is None:
+            response.close()
+            latency = time.perf_counter() - start_time
 
-        if not response_text.strip():
-            headers_summary = {k: v for k, v in response.headers.items() if k.lower() in ('content-type', 'connection', 'cf-ray', 'x-request-id', 'x-api-error', 'error')}
-            return {"error": f"Empty response received (Status: {response.status_code}, Headers: {headers_summary})"}
+            # If model used native tool_calls (no text content), reconstruct
+            # the JSON text format expected by _extract_tool_calls.
+            if not response_text.strip() and tool_call_acc:
+                first = tool_call_acc.get(0, {})
+                name = first.get("name", "")
+                args_raw = first.get("args", "{}")
+                try:
+                    args_obj = json.loads(args_raw) if args_raw else {}
+                except json.JSONDecodeError:
+                    args_obj = {}
+                response_text = json.dumps({"tool": name, "args": args_obj})
 
-        return {"ttft": ttft, "latency": latency, "tokens": tokens, "response": response_text}
+            if not response_text.strip():
+                headers_summary = {k: v for k, v in response.headers.items() if k.lower() in ('content-type', 'connection', 'cf-ray', 'x-request-id', 'x-api-error', 'error')}
+                result = {"error": f"Empty response received (Status: {response.status_code}, Headers: {headers_summary})"}
+            else:
+                result = {"ttft": ttft, "latency": latency, "tokens": tokens, "response": response_text}
 
     except requests.exceptions.ReadTimeout:
-        return {"error": f"Timed out after {TEST_TIMEOUT}s"}
+        result = {"error": f"Timed out after {TEST_TIMEOUT}s"}
     except Exception as e:
-        return {"error": str(e)}
+        result = {"error": str(e)}
+
+    latency = time.perf_counter() - start_time if result and "latency" not in result else (result.get("latency") if result else 0)
+    try:
+        sc = response.status_code
+    except (NameError, AttributeError):
+        sc = None
+    _log_api_call(
+        model_name,
+        payload,
+        result.get("response", result.get("error", "")),
+        latency,
+        error=result.get("error") if "error" in result else None,
+        status_code=sc,
+    )
+    return result
 
 
 def run_agent_loop(model_name, messages):
     """Q9 interactive agentic session: the model drives list/read/edit/test tool calls
     against a sandboxed in-memory repo, each tool result fed back as the next user turn.
     A turn error (timeout/429) ends the session without failing the model — the
-    transcript so far still gets scored. Returns (turns, error)."""
+    transcript so far still gets scored. Returns (turns, error, vfs) — the final VFS
+    is handed to Q10 so the commit message reflects Q9's actual edits."""
     vfs, events, turns = new_vfs(), [], []
     prompt, error = AGENT_PROMPT, None
     for turn_no in range(1, AGENT_TURN_LIMIT + 1):
@@ -656,11 +798,12 @@ def run_agent_loop(model_name, messages):
         messages.append({"role": "assistant", "content": turn["response"]})
         result, finished, label = handle_model_message(vfs, turn["response"], events)
         print(f"✓ {label} ({turn['latency']:.2f}s)")
+        _log_tool_call(model_name, turn["response"], result, finished, label)
         turns.append({"question": 9, "agent": True, "prompt": prompt, **turn})
         if finished:
             break
         prompt = result
-    return turns, error
+    return turns, error, vfs
 
 
 def test_model(model_name, prompts, lookup):
@@ -688,24 +831,38 @@ def test_model(model_name, prompts, lookup):
     messages = [{"role": "system", "content": TEST_SYSTEM_PROMPT}] if TEST_SYSTEM_PROMPT else []
     turns = []
     for i, question in enumerate(prompts, 1):
-        print(f"\n  Q{i}: waiting (timeout {TEST_TIMEOUT}s)...", end=" ", flush=True)
+        q_label = _extract_q_number(question, i)
+        print(f"\n  Q{q_label}: waiting (timeout {TEST_TIMEOUT}s)...", end=" ", flush=True)
         messages.append({"role": "user", "content": question})
         turn = _stream_turn(model_name, messages)
         if "error" in turn:
             print(f"✗ {turn['error']}")
             return build_result(False, {
-                "error": f"Q{i}: {turn['error']}",
+                "error": f"Q{q_label}: {turn['error']}",
                 "responses": turns,
             })
         ttft_ms = turn['ttft'] * 1000 if turn['ttft'] else 0
         print(f"✓ ttft={ttft_ms:.0f}ms tokens={turn['tokens']} latency={turn['latency']:.2f}s")
         messages.append({"role": "assistant", "content": turn["response"]})
-        turns.append({"question": i, "prompt": question, **turn})
+        turns.append({"question": q_label, "prompt": question, **turn})
 
     agent_error = None
+    commit_result = None  # (commit_msg, score, error)
+    commit_skipped = None
     if USING_DEFAULT_PROMPTS:
-        agent_turns, agent_error = run_agent_loop(model_name, messages)
+        agent_turns, agent_error, q9_vfs = run_agent_loop(model_name, messages)
         turns.extend(agent_turns)
+        # Q10 is continuous with Q9: the staged diff it commits is the model's own Q9
+        # edits, and the session is skipped entirely when Q9 didn't solve the repo
+        # (hidden tests fail or no edits) — there is nothing meaningful to commit.
+        if q9_succeeded(q9_vfs):
+            commit_turns, commit_msg, commit_score, commit_error = run_commit_loop(
+                model_name, messages, _stream_turn, TEST_TIMEOUT,
+                staged=build_staged(q9_vfs), log_fn=_log_tool_call)
+            turns.extend(commit_turns)
+            commit_result = (commit_msg, commit_score, commit_error)
+        else:
+            commit_skipped = "Q9 failed: hidden tests do not pass on final repo (or no edits made)"
 
     # Q9 agent turns are scored mechanically by replay and kept out of the judge's view.
     combined_response = "\n\n".join(f"Q{t['question']}: {t['response']}" for t in turns
@@ -719,6 +876,18 @@ def test_model(model_name, prompts, lookup):
     }
     if agent_error:
         extra["agent_error"] = agent_error
+    if commit_result:
+        msg, score, err = commit_result
+        extra["commit_message"] = msg
+        extra["commit_score"] = score
+        if err:
+            extra["commit_error"] = err
+    elif commit_skipped:
+        # Skipped ≠ attempted-and-failed: record a 0 commit score so the axis stays
+        # comparable across models, but flag the reason so the agent-halving rule in
+        # apply_det_scores (meant for genuine 0s) doesn't double-punish Q9.
+        extra["commit_skipped"] = commit_skipped
+        extra["commit_score"] = 0.0
     return build_result(True, extra)
 
 
@@ -740,6 +909,14 @@ def apply_det_scores(success_results):
         agent_msgs = [t["response"] for t in turns if t.get("agent")]
         if agent_msgs:  # absent on pre-Q9 reports; replaying the transcript rebuilds the score
             r["det_agent"] = score_agent_transcript(agent_msgs)
+        # Q10 commit score from interactive session — stored by test_model in commit_score.
+        commit_score = r.get("commit_score")
+        if commit_score is not None:
+            r["det_commit"] = commit_score
+            # A genuine 0 (model ran the loop but produced a bad message) halves the
+            # agent score; a Q9-failure skip is a different case and is left alone.
+            if commit_score == 0.0 and not r.get("commit_skipped") and "det_agent" in r:
+                r["det_agent"] = round(r["det_agent"] * 0.5, 1)
 
 
 def _extract_json_array(text):
@@ -831,6 +1008,12 @@ def _judge_batch(prompt, batch):
     return out
 
 
+def _extract_q_number(prompt_text, default):
+    """Pull the real question number from prompt text like 'Q10 (commit...)'."""
+    m = re.match(r"^Q(\d+)", prompt_text)
+    return int(m.group(1)) if m else default
+
+
 def judge_results(prompt, success_results):
     if not success_results:
         return []
@@ -881,9 +1064,10 @@ def judge_results(prompt, success_results):
         tool_edit = r.get("det_tool_edit")
         tool_seq = r.get("det_tool_sequence")
         agent = r.get("det_agent")
+        commit = r.get("det_commit")
         axes = [v for v in (s.get("planning_score"), correctness,
                             s.get("hallucination_score"), instruction, json_score,
-                            tool_read, tool_edit, tool_seq, agent)
+                            tool_read, tool_edit, tool_seq, agent, commit)
                 if isinstance(v, (int, float))]
         quality = round(sum(axes) / len(axes), 2) if axes else None
         speed = 10.0 if hi == lo else round(10 * (hi - r["total_latency"]) / (hi - lo), 2)
@@ -900,6 +1084,7 @@ def judge_results(prompt, success_results):
             "tool_edit_score": tool_edit,
             "tool_sequence_score": tool_seq,
             "agent_score": agent,
+            "commit_score": commit,
             "overall_score": quality,
             "speed_score": speed,
             "final_score": round(0.7 * quality + 0.3 * speed, 2) if quality is not None else None,
@@ -1001,11 +1186,11 @@ def record_test_result(history, model, result):
 def print_ai_table(ai_ranked_results):
     if not ai_ranked_results:
         return
-    print(f"\n{'='*148}")
+    print(f"\n{'='*162}")
     print(f"FINAL RANKING (judge: {API_MODEL} | final = 0.7*quality + 0.3*speed)")
-    print(f"{'='*148}")
-    print(f"{'Rank':<4} {'Model':<40} {'Plan':<5} {'Code':<5} {'Halluc':<7} {'Instr':<6} {'JSON':<5} {'TRead':<6} {'TEdit':<6} {'TSeq':<5} {'Agent':<6} {'Qual':<6} {'Speed':<6} {'Final':<6} {'Verdict'}")
-    print(f"{'-'*148}")
+    print(f"{'='*162}")
+    print(f"{'Rank':<4} {'Model':<40} {'Plan':<5} {'Code':<5} {'Halluc':<7} {'Instr':<6} {'JSON':<5} {'TRead':<6} {'TEdit':<6} {'TSeq':<5} {'Agent':<6} {'Commit':<7} {'Qual':<6} {'Speed':<6} {'Final':<6} {'Verdict'}")
+    print(f"{'-'*162}")
     for i, r in enumerate(ai_ranked_results, 1):
         def fmt(v):
             return str(v) if v is not None else '?'
@@ -1013,10 +1198,10 @@ def print_ai_table(ai_ranked_results):
               f"{fmt(r['hallucination_score']):<7} {fmt(r['instruction_score']):<6} "
               f"{fmt(r.get('json_score')):<5} "
               f"{fmt(r.get('tool_read_score')):<6} {fmt(r.get('tool_edit_score')):<6} {fmt(r.get('tool_sequence_score')):<5} "
-              f"{fmt(r.get('agent_score')):<6} "
+              f"{fmt(r.get('agent_score')):<6} {fmt(r.get('commit_score')):<7} "
               f"{fmt(r['overall_score']):<6} {fmt(r['speed_score']):<6} {fmt(r['final_score']):<6} "
               f"{r.get('verdict') or ''}")
-    print(f"{'='*148}")
+    print(f"{'='*162}")
 
     print("\nBest per use case:")
     for label, key in [("coding", "correctness_score"), ("planning", "planning_score"),
@@ -1025,7 +1210,8 @@ def print_ai_table(ai_ranked_results):
                        ("structured output", "json_score"),
                        ("tool read", "tool_read_score"), ("tool edit", "tool_edit_score"),
                        ("tool sequence", "tool_sequence_score"),
-                       ("agentic session", "agent_score"), ("speed", "speed_score")]:
+                       ("agentic session", "agent_score"),
+                       ("commit message", "commit_score"), ("speed", "speed_score")]:
         scored = [r for r in ai_ranked_results if isinstance(r.get(key), (int, float))]
         if scored:
             best = max(scored, key=lambda r: (r[key], r.get("final_score") or -1))
@@ -1065,6 +1251,7 @@ def record_judge_ranking(history, ranked_results, run_id=None):
             "tool_edit": r.get("tool_edit_score"),
             "tool_sequence": r.get("tool_sequence_score"),
             "agent": r.get("agent_score"),
+            "commit": r.get("commit_score"),
             "quality": r.get("overall_score"),
             "speed": r.get("speed_score"),
             "final": r.get("final_score"),
@@ -1122,10 +1309,11 @@ def main():
                   f"{len(models)} new models remaining\n")
 
     print(f"Testing {len(models)} models against {API_BASE_URL}")
-    agent_note = (f" + interactive Q9 agent session (up to {AGENT_TURN_LIMIT} tool turns)"
-                  if USING_DEFAULT_PROMPTS else "")
-    print(f"Prompt: {len(TEST_PROMPTS)} questions, asked as separate turns in one conversation "
-          f"per model{agent_note}\n")
+    interactive_note = (f" + Q9 agent session (up to {AGENT_TURN_LIMIT} tool turns)"
+                        f" + Q10 commit session (up to {COMMIT_TURN_LIMIT} tool turns)"
+                        if USING_DEFAULT_PROMPTS else "")
+    print(f"Prompt: {len(TEST_PROMPTS)} questions + up to {AGENT_TURN_LIMIT + COMMIT_TURN_LIMIT} "
+          f"interactive tool turns per model{interactive_note}\n")
 
     results = []
 
@@ -1181,7 +1369,7 @@ def main():
     success_non_reasoning = [r for r in success_results if r.get('reasoning') is not True]
 
     if USING_DEFAULT_PROMPTS:
-        print("Scoring Q2/Q4/Q5/Q6-Q8 deterministically...", flush=True)
+        print("Scoring Q2/Q4/Q5/Q6-Q10 deterministically...", flush=True)
         apply_det_scores(success_results)
 
     # Report is written BEFORE judging so a judge failure/interrupt never loses the

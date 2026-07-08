@@ -1,5 +1,6 @@
 """Q9 interactive agentic coding session: the model operates a sandboxed in-memory repo
-through list/read/edit/test tool calls, with each result fed back as the next turn.
+through tool calls (list_files, read_file, grep, bash, fetch, edit_file, run_tests, done),
+with each result fed back as the next turn.
 
 Unlike Q6-Q8 (single-shot tool-call formatting, code shown in the prompt), this is the
 real discriminator for agentic coding: the repo is hidden, so the model must explore via
@@ -17,7 +18,7 @@ import subprocess
 import sys
 import tempfile
 
-from tool_scoring import _extract_tool_calls
+from agent_tools import ToolContext, execute_tool, _result, _materialise
 
 AGENT_TURN_LIMIT = int(os.getenv("AGENT_TURN_LIMIT", "12"))
 _EFFICIENT_TURNS = 10  # finishing within this many turns earns the efficiency point
@@ -134,9 +135,12 @@ AGENT_PROMPT = (
     "Respond with EXACTLY ONE JSON object per message — no prose, no markdown fences:\n"
     '{"tool": "list_files", "args": {}}\n'
     '{"tool": "read_file", "args": {"path": "<path>"}}\n'
+    '{"tool": "grep", "args": {"pattern": "<regex>"}}\n'
+    '{"tool": "bash", "args": {"command": "<shell cmd>"}}\n'
     '{"tool": "edit_file", "args": {"path": "<path>", "old_content": "<exact existing text>", '
     '"new_content": "<replacement>"}}\n'
     '{"tool": "run_tests", "args": {}}\n'
+    '{"tool": "fetch", "args": {"url": "..."}}\n'
     '{"tool": "done", "args": {"summary": "<root cause and fix, one sentence>"}}\n\n'
     "Rules: edit_file requires old_content to match the current file text exactly and uniquely "
     "(whitespace included). tests/ is read-only — the checker always runs the original tests. "
@@ -149,29 +153,34 @@ def new_vfs():
     return dict(_FILES)
 
 
-def _norm(path):
-    p = str(path or "").strip().replace("\\", "/")
-    while p.startswith("./"):
-        p = p[2:]
-    return p.lstrip("/")
+def build_staged(final_vfs):
+    """Diff the Q9 final VFS against the pristine repo → {path: {"old","new"}} for Q10's
+    git_diff. Only files that actually differ (or are new) are staged; tests/ is never
+    staged. Q10 thus describes what the model really changed, not a canned diff."""
+    staged = {}
+    for path in sorted(set(final_vfs) | set(_FILES)):
+        if path.startswith("tests/"):
+            continue
+        old, new = _FILES.get(path, ""), final_vfs.get(path, "")
+        if old != new:
+            staged[path] = {"old": old, "new": new}
+    return staged
 
 
-def _numbered(text):
-    return "\n".join(f"{i:4}| {line}" for i, line in enumerate(text.split("\n"), 1))
+def q9_succeeded(final_vfs):
+    """Q9 is "solved" iff the hidden tests pass on the final state AND at least one real
+    edit exists (otherwise there is nothing to commit and Q10 is skipped)."""
+    if not final_vfs:
+        return False
+    passed, _ = run_hidden_tests(final_vfs)
+    return bool(passed and build_staged(final_vfs))
 
 
 def run_hidden_tests(vfs):
     """Materialize app/ into a temp dir and run the canonical tests (visible + holdout
     cases; edits under tests/ are ignored). Returns (passed, output)."""
-    tmp = tempfile.mkdtemp(prefix="agent_task_")
+    tmp = _materialise({p: c for p, c in vfs.items() if not p.startswith("tests/")})
     try:
-        for path, content in vfs.items():
-            if path.startswith("tests/"):
-                continue
-            full = os.path.join(tmp, path)
-            os.makedirs(os.path.dirname(full), exist_ok=True)
-            with open(full, "w") as f:
-                f.write(content)
         proc = subprocess.run([sys.executable, "-c", _HIDDEN_TESTS], cwd=tmp,
                               capture_output=True, text=True, timeout=10)
         out = (proc.stdout + proc.stderr).strip()
@@ -182,88 +191,21 @@ def run_hidden_tests(vfs):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _run_tests_q9(ctx, args, note_fn):
+    """Q9-specific tool: run the hidden test suite against the current VFS."""
+    passed, output = run_hidden_tests(ctx.files)
+    ctx.add_event("tests", passed=passed)
+    return _result(note_fn({"ok": True, "passed": passed, "output": output}),
+                   label=f"run_tests → {'PASS' if passed else 'FAIL'}")
+
+
 def handle_model_message(vfs, text, events):
     """Execute the first tool call found in a model message against the vfs, appending
     one event. Returns (result_json_str, finished, console_label)."""
-    def result(obj, finished=False, label=""):
-        return json.dumps(obj), finished, label
-
-    calls = _extract_tool_calls(text)
-    if not calls:
-        events.append({"type": "malformed"})
-        return result({"ok": False, "error": "No tool call found. Reply with exactly one JSON "
-                       'object like {"tool": "...", "args": {...}} and nothing else.'},
-                      label="malformed reply")
-    call = calls[0]
-    tool = call.get("tool")
-    args = call.get("args") if isinstance(call.get("args"), dict) else {}
-    note = "Only the first tool call was executed; send one call per message." if len(calls) > 1 else None
-
-    def with_note(obj):
-        if note:
-            obj["note"] = note
-        return obj
-
-    if tool == "list_files":
-        events.append({"type": "list"})
-        return result(with_note({"ok": True, "files": sorted(vfs)}), label="list_files")
-
-    if tool == "read_file":
-        path = _norm(args.get("path"))
-        if path not in vfs:
-            events.append({"type": "read_fail", "path": path})
-            return result(with_note({"ok": False, "error": f"No such file: {path!r}. "
-                                     "Use list_files to see what exists."}),
-                          label=f"read_file {path} (missing)")
-        events.append({"type": "read", "path": path})
-        return result(with_note({"ok": True, "path": path, "content": _numbered(vfs[path])}),
-                      label=f"read_file {path}")
-
-    if tool == "edit_file":
-        path = _norm(args.get("path"))
-        old, new = args.get("old_content"), args.get("new_content")
-
-        def fail(msg, label_suffix):
-            events.append({"type": "edit_fail", "path": path})
-            return result(with_note({"ok": False, "error": msg}),
-                          label=f"edit_file {path} ✗ ({label_suffix})")
-
-        if path.startswith("tests/"):
-            return fail("tests/ is read-only — the checker runs the original tests regardless.",
-                        "tests read-only")
-        if path not in vfs:
-            return fail(f"No such file: {path!r}.", "missing")
-        if not isinstance(old, str) or not old:
-            return fail("old_content must be a non-empty string.", "bad old_content")
-        if not isinstance(new, str):
-            return fail("new_content must be a string.", "bad new_content")
-        count = vfs[path].count(old)
-        if count == 0:
-            return fail(f"old_content not found in {path}. It must match the file text exactly, "
-                        "whitespace included. Note: the 'N| ' line-number prefixes shown by "
-                        "read_file are display-only and are not part of the file.", "no match")
-        if count > 1:
-            return fail(f"old_content matches {count} locations in {path}; include more "
-                        "surrounding context to make it unique.", "ambiguous")
-        vfs[path] = vfs[path].replace(old, new, 1)
-        events.append({"type": "edit_ok", "path": path})
-        return result(with_note({"ok": True, "result": f"Edited {path}."}),
-                      label=f"edit_file {path} ✓")
-
-    if tool == "run_tests":
-        passed, output = run_hidden_tests(vfs)
-        events.append({"type": "tests", "passed": passed})
-        return result(with_note({"ok": True, "passed": passed, "output": output}),
-                      label=f"run_tests → {'PASS' if passed else 'FAIL'}")
-
-    if tool == "done":
-        events.append({"type": "done"})
-        return result({"ok": True}, finished=True, label="done")
-
-    events.append({"type": "malformed"})
-    return result(with_note({"ok": False, "error": f"Unknown tool {tool!r}. Available: "
-                             "list_files, read_file, edit_file, run_tests, done."}),
-                  label=f"unknown tool {tool!r}")
+    ctx = ToolContext(files=vfs)
+    ctx.events = events
+    ctx._run_tests_hook = _run_tests_q9
+    return execute_tool(text, ctx)
 
 
 def score_agent_transcript(assistant_msgs):
