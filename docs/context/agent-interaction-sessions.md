@@ -60,9 +60,9 @@ The tools adapt their behavior based on the active `ToolContext` attributes:
 
 ---
 
-## 4. Q9→Q10 Continuity
+## 4. Q9→Q10 Staged-Diff Handoff (Fresh Q10 Session)
 
-Q9 and Q10 are **continuous**, not independent:
+Q10 shares Q9's **staged diff** but starts a **fresh conversation** (no Q1–Q9 message history). This tests whether the model proactively inspects staged changes via the skill's git tools rather than asking what to commit:
 
 1. **`run_agent_loop` returns the final VFS** (`agent_task.py`). After the model finishes Q9, the in-memory repo (`vfs` dict) contains whatever edits the model made.
 
@@ -72,7 +72,9 @@ Q9 and Q10 are **continuous**, not independent:
 
 4. **Q10's sandbox reflects Q9's real work**: `run_commit_loop(..., staged=...)` → `_new_commit_ctx(staged=...)` → `git_diff`/`git_staged` show the model's actual Q9 edits, not a canned diff. The commit message the model writes must describe what it genuinely changed.
 
-5. **Skip when Q9 fails**: If `q9_succeeded()` returns `False`, Q10 is skipped entirely — no session runs. The result gets `commit_skipped` (reason string) + `commit_score = 0.0` so the commit axis stays comparable across models, but the **agent-halving penalty does not fire** (see §5).
+5. **Q10 conversation is fresh, prompt is slash-expanded**: `main.py` builds a new `commit_messages` list containing only the system prompt (no Q1–Q9 turns) and passes it to `run_commit_loop`. The Q10 prompt source (`COMMIT_AGENT_PROMPT`) is the minimal `/caveman-commit staged`. A parser layer (`expand_skill_commands` in `agent_commit.py`) detects `/skill-name` patterns and expands known skills to `[Skill "<name>" requested: call read_skill(name="<name>") to load its rules, then follow them.]`. Unknown slashes left intact; no tool list or steps injected (API payload + skill content cover those). The model must read the skill to discover its rules and boundaries (including the git_commit ban), then inspect staged changes itself.
+
+6. **Skip when Q9 fails**: If `q9_succeeded()` returns `False`, Q10 is skipped entirely — no session runs. The result gets `commit_skipped` (reason string) + `commit_score = 0.0` so the commit axis stays comparable across models, but the **graduated agent penalty does not fire** (see §5).
 
 ---
 
@@ -80,8 +82,10 @@ Q9 and Q10 are **continuous**, not independent:
 
 * **Q9 Agent Score (0-10):** Evaluates if checkout tests pass, whether file reads preceded edits, how many edit attempts failed, and whether execution finished within efficient limits.
 * **Q10 Commit Score (0-10):** Evaluates if the final commit message follows Conventional Commits formatting, stays within 72 characters, mentions changed files/symbols, and lacks AI attribution or filler.
-* **Agent-halving penalty (genuine failure only):** If the model *ran* the Q10 loop but produced a bad commit message (`commit_score == 0.0` and no `commit_skipped` flag), `det_agent` is halved (`det_agent = det_agent * 0.5`) in `apply_det_scores`. This penalises models that fail skill-based execution.
-* **Skipped ≠ failed:** When Q10 is skipped (`commit_skipped` set), `commit_score` is still `0.0` for axis comparability, but the agent-halving penalty is **suppressed** — Q9 was already scored independently, skipping the commit loop shouldn't double-punish the agent score.
+* **Blind-commit penalty:** Because Q10 starts with no Q1–Q9 history, the model must inspect staged changes itself (`git_staged`/`git_diff`/`git status`/`git diff`, including via the bash git router). If the session logs no `inspect_staged`/`inspect_diff` event before the commit, the message-format score is halved (`base * 0.5`) so a blind guess can't match a model that actually read the diff. Tracked in `run_commit_loop`/`score_commit_session` via `_inspected_staged()`; each Q10 turn records an `inspected` flag.
+* **git_commit violation penalty:** The caveman-commit skill §Boundaries says "Only generates the commit message. Does not run `git commit`." A model that calls `git_commit` (or `git commit -m` via bash) instead of outputting the message via `done` earns `base * 0.5` (stacks with blind penalty: both fire → `base * 0.25`). `_git_commit` fires a distinct `git_commit_used` event; `_used_git_commit()` detects it.
+* **Graduated agent penalty:** `apply_det_scores` reduces `det_agent` based on final `commit_score` (after blind + violation penalties): `< 5.0` → `det_agent * 0.5`, `< 8.0` → `det_agent * 0.75`, `>= 8.0` → no change. A model that violated the skill and got a reduced commit score cascades into a severe agent-axis reduction. Old reports are handled retroactively: `apply_det_scores` detects `git_commit` from stored Q10 turns and applies the penalty even if `commit_score` was stored before the feature existed.
+* **Skipped ≠ failed:** When Q10 is skipped (`commit_skipped` set), `commit_score` is still `0.0` for axis comparability, but the graduated agent penalty is **suppressed** — Q9 was already scored independently, skipping the commit loop shouldn't double-punish the agent score.
 
 ---
 
@@ -150,10 +154,14 @@ Full containment via Docker/Podman (no default network, read-only root, dropped 
 - **`done (empty)` in Q10 is a rejection, not a crash.** The `✓` in console output means the stream call succeeded, not that the tool succeeded. The model called `done` without `commit_message` (required in Q10 context); the error is fed back as the next prompt. This is the self-correcting recovery loop — same pattern as Q9's `AGENT_RECOVERY` test case.
 - **`commit_message` must be inside `args`, not top-level.** Models sometimes send `{"tool":"done","commit_message":"..."}` (sibling of `tool`). The dispatcher treats missing/non-dict `args` as `{}`, so `_done` sees empty `commit_message` and rejects. A correctly-structured `{"tool":"done","args":{"commit_message":"..."}}` is required to finish.
 - **`build_staged()` stores full file content, not just the changed line.** The `old`/`new` values are the entire file text before/after, because `git_diff` (`agent_tools.py:_git_diff`) generates a unified diff from whole-file content. Test assertions must check `in`, not equality against a single line.
-- **Q10 skipped ≠ Q10 failed.** `commit_skipped` produces `commit_score=0.0` for axis comparability but suppresses the agent-halving penalty. `apply_det_scores` checks `not r.get("commit_skipped")` before halving `det_agent`.
+- **Q10 skipped ≠ Q10 failed.** `commit_skipped` produces `commit_score=0.0` for axis comparability but suppresses the graduated agent penalty. `apply_det_scores` checks `not r.get("commit_skipped")` before reducing `det_agent`.
+- **`git_commit` in Q10 is a skill violation.** The caveman-commit skill §Boundaries says "Does not run `git commit`." Models that call `git_commit` or `git commit -m` via bash get their commit score halved and their agent score severely reduced. Detected via `git_commit_used` event (live) or from stored turns (retroactive re-judging).
 - **`_route_git_via_bash` strips command prefixes.** `sudo git diff`, `env git status`, `FOO=bar git diff` all get routed. But it uses `shlex.split`, so commands with unbalanced quotes fall through to real bash (intentionally — let bash surface the parse error).
 
 ---
 
 ## Last updated
 2026-07-08 — Added Q9→Q10 continuity (build_staged/q9_succeeded/skip logic), bash git routing (_route_git_via_bash), tool execution logging (_log_tool_call), security/RCE surface documentation, and gotchas section.
+2026-07-08 — Q10 now starts a fresh session (drops Q1–Q9 message history); only the staged diff carries over. Tests proactive staged-diff inspection. Section §4 retitled.
+2026-07-08 — Added blind-commit penalty: Q10 message-format score halved when no `inspect_staged`/`inspect_diff` event precedes the commit. git/skill tools now fire events (`inspect_staged`, `inspect_diff`, `list_skills`, `read_skill`). §5 updated.
+2026-07-08 — Added git_commit violation penalty (skill says don't run git commit) + graduated agent penalty (commit_score < 5 → det_agent * 0.5, < 8 → * 0.75). Old reports handled retroactively. §5 rewritten.

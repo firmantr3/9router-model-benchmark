@@ -852,15 +852,20 @@ def test_model(model_name, prompts, lookup):
     if USING_DEFAULT_PROMPTS:
         agent_turns, agent_error, q9_vfs = run_agent_loop(model_name, messages)
         turns.extend(agent_turns)
-        # Q10 is continuous with Q9: the staged diff it commits is the model's own Q9
-        # edits, and the session is skipped entirely when Q9 didn't solve the repo
-        # (hidden tests fail or no edits) — there is nothing meaningful to commit.
+        # Q10 starts fresh: drop the Q1-Q9 conversation so the model must
+        # proactively inspect staged changes via the skill's git tools
+        # (git_staged/git_diff). Bad models ask what to commit; good ones
+        # check the staged diff first, then write the Conventional Commits
+        # message. The staged diff is still the model's own Q9 edits; the
+        # session is skipped when Q9 didn't solve the repo.
         if q9_succeeded(q9_vfs):
-            commit_turns, commit_msg, commit_score, commit_error = run_commit_loop(
-                model_name, messages, _stream_turn, TEST_TIMEOUT,
+            commit_messages = ([{"role": "system", "content": TEST_SYSTEM_PROMPT}]
+                               if TEST_SYSTEM_PROMPT else [])
+            commit_turns, commit_msg, commit_score, commit_error, commit_violation = run_commit_loop(
+                model_name, commit_messages, _stream_turn, TEST_TIMEOUT,
                 staged=build_staged(q9_vfs), log_fn=_log_tool_call)
             turns.extend(commit_turns)
-            commit_result = (commit_msg, commit_score, commit_error)
+            commit_result = (commit_msg, commit_score, commit_error, commit_violation)
         else:
             commit_skipped = "Q9 failed: hidden tests do not pass on final repo (or no edits made)"
 
@@ -877,9 +882,11 @@ def test_model(model_name, prompts, lookup):
     if agent_error:
         extra["agent_error"] = agent_error
     if commit_result:
-        msg, score, err = commit_result
+        msg, score, err, violation = commit_result
         extra["commit_message"] = msg
         extra["commit_score"] = score
+        if violation:
+            extra["commit_violation"] = True
         if err:
             extra["commit_error"] = err
     elif commit_skipped:
@@ -913,10 +920,26 @@ def apply_det_scores(success_results):
         commit_score = r.get("commit_score")
         if commit_score is not None:
             r["det_commit"] = commit_score
-            # A genuine 0 (model ran the loop but produced a bad message) halves the
-            # agent score; a Q9-failure skip is a different case and is left alone.
-            if commit_score == 0.0 and not r.get("commit_skipped") and "det_agent" in r:
-                r["det_agent"] = round(r["det_agent"] * 0.5, 1)
+            # Retroactive violation detection: reports from before the git_commit
+            # penalty store commit_score without the violation reduction. Detect
+            # from turns and adjust so re-judging old reports stays fair.
+            if not r.get("commit_violation"):
+                q10_msgs = [t.get("response", "") for t in turns
+                            if t.get("question") == 10]
+                if any("git_commit" in msg or "git commit" in msg
+                       for msg in q10_msgs):
+                    r["commit_violation"] = True
+                    commit_score = round(commit_score * 0.5, 1)
+                    r["det_commit"] = commit_score
+            # Graduated agent penalty: bad commit quality severely reduces the agent
+            # axis. commit_score already includes blind-commit and git_commit penalties
+            # from run_commit_loop, so a model that violated the skill's boundaries
+            # cascades through here. Skipped Q10 (Q9 failed) is left alone.
+            if not r.get("commit_skipped") and "det_agent" in r:
+                if commit_score < 5.0:
+                    r["det_agent"] = round(r["det_agent"] * 0.5, 1)
+                elif commit_score < 8.0:
+                    r["det_agent"] = round(r["det_agent"] * 0.75, 1)
 
 
 def _extract_json_array(text):

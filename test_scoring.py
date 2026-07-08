@@ -3,7 +3,7 @@ import json
 from main import score_instruction, score_code, score_json, Q4_EXPECTED, Q5_EXPECTED
 from tool_scoring import score_tool_read, score_tool_edit, score_tool_sequence
 from agent_task import score_agent_transcript, build_staged, q9_succeeded, new_vfs
-from agent_commit import _new_commit_ctx, score_commit_message
+from agent_commit import _new_commit_ctx, score_commit_message, score_commit_session
 from agent_tools import ToolContext, execute_tool
 
 # --- Q4: instruction following (word-order reversal + per-word letter reversal) ---
@@ -271,5 +271,57 @@ assert d["ok"] is False and "git_status" in d["error"]
 # Non-git bash still falls through to real execution
 d, _, _ = _bash_ok(execute_tool(_call(tool="bash", args={"command": "echo hello"}), _gitctx))
 assert d["ok"] is True and "hello" in d["stdout"]
+
+# --- Q10 blind-commit penalty: fresh session rewards proactive staged inspection ---
+# A valid Conventional Commits message that names the changed symbol scores full base.
+_MSG = "fix(money): round cents with round() instead of int truncation"
+assert score_commit_message(_MSG) == 10.0
+
+# Good model: inspects the staged diff FIRST, then commits → keeps full score.
+_GOOD_SESSION = [
+    _call(tool="git_diff", args={}),
+    _call(tool="done", args={"commit_message": _MSG}),
+]
+_gmsg, gscore = score_commit_session(_GOOD_SESSION)
+assert _gmsg == _MSG and gscore == 10.0, (_gmsg, gscore)
+
+# Same path via bash-routed `git diff` also counts as inspection.
+_GOOD_BASH = [
+    _call(tool="bash", args={"command": "git diff --cached"}),
+    _call(tool="done", args={"commit_message": _MSG}),
+]
+_bmsg, bscore = score_commit_session(_GOOD_BASH)
+assert bscore == 10.0, bscore
+
+# Bad model: commits blind without ever inspecting staged → half credit (5.0).
+_BLIND = [
+    _call(tool="done", args={"commit_message": _MSG}),
+]
+_bmsg2, blscore = score_commit_session(_BLIND)
+assert blscore == 5.0, blscore
+
+# --- Q10 git_commit violation: skill says "Does not run git commit" ---
+# Model uses git_commit tool instead of done → violation halves the score.
+_VIOLATION_SESSION = [
+    _call(tool="git_diff", args={}),
+    _call(tool="git_commit", args={"message": _MSG}),
+]
+_vmsg, vscore = score_commit_session(_VIOLATION_SESSION)
+assert vscore == 5.0, vscore  # inspected (no blind penalty) but violated (*0.5)
+
+# Violation via bash `git commit -m "..."` also counts.
+_VIOLATION_BASH = [
+    _call(tool="git_diff", args={}),
+    _call(tool="bash", args={"command": 'git commit -m "fix(money): round cents"'}),
+]
+_, vbscore = score_commit_session(_VIOLATION_BASH)
+assert vbscore == 5.0, vbscore  # inspected + violated = base * 0.5
+
+# Blind + violation stack: base * 0.5 * 0.5 = base * 0.25.
+_BOTH = [
+    _call(tool="git_commit", args={"message": _MSG}),
+]
+_, bothscore = score_commit_session(_BOTH)
+assert bothscore == 2.5, bothscore  # no inspection + violation = 10 * 0.25
 
 print("ok")

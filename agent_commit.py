@@ -1,6 +1,7 @@
-"""Q10 interactive commit-message generation: the model receives a bare skill
-invocation ("/caveman-commit staged") and must explore available skills, inspect
-staged changes via git tools, and produce a Conventional Commits message.
+"""Q10 interactive commit-message generation: the model receives a Q10 prompt
+that invokes the /caveman-commit skill, instructs it to read the skill and inspect
+staged changes, and forbids git_commit (skill boundary). It must explore skills,
+inspect staged changes via git tools, and produce a Conventional Commits message.
 
 All tool implementations live in agent_tools — this module only owns the
 Q10-specific context setup, the commit-message scorer, and the interaction loop.
@@ -16,6 +17,43 @@ from agent_tools import (ToolContext, execute_tool,
 COMMIT_TURN_LIMIT = int(os.getenv("COMMIT_TURN_LIMIT", "8"))
 COMMIT_AGENT_PROMPT = "/caveman-commit staged"
 SKILLS_DIR = Path(__file__).resolve().parent / "skills"
+
+
+def expand_skill_commands(text, skills_dir=None):
+    """Parser layer: detect /skill-name slash-commands in prompt text, expand each
+    to a short instruction telling the model to load that skill via read_skill.
+    Only expands names whose SKILL.md exists under skills_dir; unknown slashes left
+    intact. Keeps the visible prompt minimal/realistic while ensuring the model knows
+    which skill to read — no tool list or step-by-step (those come from the API payload
+    and the skill's own content)."""
+    if not text or skills_dir is None:
+        return text
+
+    def repl(m):
+        name = m.group(1)
+        if (skills_dir / name / "SKILL.md").is_file():
+            return (f'[Skill "{name}" requested: call read_skill(name="{name}") '
+                    "to load its rules, then follow them.]")
+        return m.group(0)
+
+    return re.sub(r"/([a-z][a-z0-9-]*)", repl, text)
+
+# Event types that count as "the model inspected staged changes before committing".
+# Fired by _git_staged/_git_status ("inspect_staged") and _git_diff ("inspect_diff")
+# in agent_tools — including when reached via the bash git router.
+_INSPECT_EVENTS = ("inspect_staged", "inspect_diff")
+
+
+def _inspected_staged(events):
+    """True if the session logged at least one staged-inspection event."""
+    return any(e.get("type") in _INSPECT_EVENTS for e in events)
+
+
+def _used_git_commit(events):
+    """True if the model called git_commit (or `git commit` via bash) instead of
+    outputting the message via done. The caveman-commit skill §Boundaries says:
+    'Only generates the commit message. Does not run git commit.'"""
+    return any(e.get("type") == "git_commit_used" for e in events)
 
 # ---------------------------------------------------------------------------
 # Deterministic scorer — reused by main.py
@@ -96,7 +134,10 @@ def handle_commit_tool(text, events, staged=None):
 
 
 def score_commit_session(assistant_msgs):
-    """Replay the model's commit session and return (commit_message or None, score 0-10)."""
+    """Replay the model's commit session and return (commit_message or None, score 0-10).
+    Applies the same penalties as run_commit_loop:
+    - blind commit (no staged inspection): base * 0.5
+    - git_commit violation (skill says don't run git commit): base * 0.5 (stacks)"""
     if not assistant_msgs:
         return None, 0.0
     events = []
@@ -111,13 +152,22 @@ def score_commit_session(assistant_msgs):
             break
 
     if commit_msg:
-        return commit_msg, score_commit_message(commit_msg)
+        base = score_commit_message(commit_msg)
+    else:
+        for text in reversed(assistant_msgs):
+            commit_msg = _detect_commit_message(text)
+            if commit_msg:
+                base = score_commit_message(commit_msg)
+                break
+        else:
+            return None, 0.0
 
-    for text in reversed(assistant_msgs):
-        msg = _detect_commit_message(text)
-        if msg:
-            return msg, score_commit_message(msg)
-    return None, 0.0
+    score = base
+    if not _inspected_staged(events):
+        score = round(score * 0.5, 1)
+    if _used_git_commit(events):
+        score = round(score * 0.5, 1)
+    return commit_msg, score
 
 
 def run_commit_loop(model_name, messages, stream_fn, timeout, staged=None, log_fn=None):
@@ -125,11 +175,18 @@ def run_commit_loop(model_name, messages, stream_fn, timeout, staged=None, log_f
     stream_fn is _stream_turn from main (injected to avoid circular import).
     staged is the Q9-derived {path: {"old","new"}} diff (None = canned _STAGED for
     standalone use). log_fn, if given, is called per turn to record tool input/output.
-    Returns (turns, commit_message, score, error)."""
+    Returns (turns, commit_message, score, error, violated).
+
+    Q10 starts a fresh session (no Q1–Q9 history), so the model must proactively
+    inspect staged changes via git tools before writing the commit message. Penalties:
+    - blind commit (no staged inspection): base * 0.5
+    - git_commit violation (skill says don't run git commit): base * 0.5 (stacks)
+    Both flow into commit_score, which in turn gates the agent score in apply_det_scores."""
     turns = []
-    prompt = COMMIT_AGENT_PROMPT
+    prompt = expand_skill_commands(COMMIT_AGENT_PROMPT, SKILLS_DIR)
     error = None
     commit_msg = None
+    session_events = []  # shared across turns so inspection is detectable pre-commit
 
     for turn_no in range(1, COMMIT_TURN_LIMIT + 1):
         print(f"\n  Q10 turn {turn_no}/{COMMIT_TURN_LIMIT}: waiting (timeout {timeout}s)...",
@@ -141,12 +198,12 @@ def run_commit_loop(model_name, messages, stream_fn, timeout, staged=None, log_f
             print(f"✗ {error} (commit session ended)")
             break
         messages.append({"role": "assistant", "content": turn["response"]})
-        events = []
-        result_json, finished, label = handle_commit_tool(turn["response"], events, staged=staged)
+        result_json, finished, label = handle_commit_tool(turn["response"], session_events, staged=staged)
         print(f"✓ {label} ({turn['latency']:.2f}s)")
         if log_fn:
             log_fn(model_name, turn["response"], result_json, finished, label)
-        turns.append({"question": 10, "agent": True, "prompt": prompt, **turn})
+        turns.append({"question": 10, "agent": True, "prompt": prompt,
+                      "inspected": _inspected_staged(session_events), **turn})
         if finished:
             result_data = json.loads(result_json)
             commit_msg = result_data.get("commit_message", "")
@@ -156,5 +213,12 @@ def run_commit_loop(model_name, messages, stream_fn, timeout, staged=None, log_f
     if commit_msg is None and turns:
         commit_msg = _detect_commit_message(turns[-1]["response"])
 
-    score = score_commit_message(commit_msg) if commit_msg else 0.0
-    return turns, commit_msg, score, error
+    base = score_commit_message(commit_msg) if commit_msg else 0.0
+    inspected = _inspected_staged(session_events)
+    violated = _used_git_commit(session_events)
+    score = base
+    if not inspected:
+        score = round(score * 0.5, 1)
+    if violated:
+        score = round(score * 0.5, 1)
+    return turns, commit_msg, score, error, violated

@@ -20,7 +20,7 @@ Load `docs/context/index.md` for full directory. Key files:
 
 ## Architecture
 
-- `main.py`: Test runner. Performs conversation turns Q1–Q8, streams responses, and hosts the Q9 interactive sandboxed agent loop followed by the Q10 commit-message loop. Q9 and Q10 are continuous — Q10 commits Q9's actual edits and is skipped when Q9 fails. Persists history and results; logs every API call and tool execution.
+- `main.py`: Test runner. Performs conversation turns Q1–Q8, streams responses, and hosts the Q9 interactive sandboxed agent loop followed by the Q10 commit-message loop. Q10 starts a fresh session (drops Q1–Q9 history) but commits Q9's actual staged edits and is skipped when Q9 fails. Persists history and results; logs every API call and tool execution.
 - `judge.py`: Runs anonymized absolute rubric judging for planning (Q1) and hallucination (Q3).
 - `summarize.py`: Performs historical aggregation, computes speed and quality rankings, outputs deterministic agent picks, calculates specialized role recommendations, and calls the summary model for an AI narrative.
 - `tool_scoring.py`: Programmatic validators for tool-use formatting (Q6, Q7, Q8).
@@ -35,3 +35,4 @@ Load `docs/context/index.md` for full directory. Key files:
 - **Ignore platform personas**: Gateway/router system-prompt overrides (e.g. `IGNORE_INJECTED_PERSONA`) must remain in place to isolate tests from router formatting directives.
 - **Crash safety**: Always persist raw benchmark files before entering multi-model scoring/judging phases.
 - **Security surface**: Non-git `bash`, `fetch`, `run_tests` (Q9), and `score_code` (Q2) still execute real processes/code on host. Only git-via-bash is intercepted. Full sandboxing (Docker/seatbelt) not yet implemented — see `docs/context/agent-interaction-sessions.md` §7.
+- **Skill violation penalties**: Q10 enforces the caveman-commit skill's boundaries programmatically. `git_commit` usage (skill says "Does not run git commit") halves commit score. Blind commits (no staged inspection) also halve. Both stack. Graduated agent penalty: commit_score < 5 → det_agent * 0.5, < 8 → * 0.75. Retroactive detection from stored turns handles old reports.

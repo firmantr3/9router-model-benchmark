@@ -284,6 +284,7 @@ def _list_skills(ctx, args, note_fn):
     if not ctx.skills_dir or not ctx.skills_dir.is_dir():
         return _result(note_fn({"ok": True, "skills": []}), label="list_skills")
     skills = sorted(p.name for p in ctx.skills_dir.iterdir() if p.is_dir())
+    ctx.add_event("list_skills")
     return _result(note_fn({"ok": True, "skills": skills}), label="list_skills")
 
 
@@ -301,6 +302,7 @@ def _read_skill(ctx, args, note_fn):
                                 "Use list_skills to see what's available."}),
                        label=f"read_skill {name} (missing)")
     content = skill_path.read_text()
+    ctx.add_event("read_skill", name=name)
     return _result(note_fn({"ok": True, "skill": name, "content": content}),
                    label=f"read_skill {name}")
 
@@ -308,12 +310,14 @@ def _read_skill(ctx, args, note_fn):
 def _git_staged(ctx, args, note_fn):
     if ctx.staged is None:
         return _result(note_fn({"ok": True, "staged": []}), label="git_staged")
+    ctx.add_event("inspect_staged")
     return _result(note_fn({"ok": True, "staged": sorted(ctx.staged)}), label="git_staged")
 
 
 def _git_diff(ctx, args, note_fn):
     if not ctx.staged:
         return _result(note_fn({"ok": True, "diff": ""}), label="git_diff (empty)")
+    ctx.add_event("inspect_diff")
     lines = []
     for path in sorted(ctx.staged):
         ch = ctx.staged[path]
@@ -334,16 +338,21 @@ def _git_diff(ctx, args, note_fn):
 def _git_status(ctx, args, note_fn):
     """Show working tree status — staged changes if any, plus untracked hints."""
     staged = sorted(ctx.staged) if ctx.staged else []
+    ctx.add_event("inspect_staged")
     info = {"staged": staged, "branch": "main"}
     return _result(note_fn({"ok": True, **info}), label="git_status")
 
 
 def _git_commit(ctx, args, note_fn):
-    """Create a commit with a message. In the sandbox this signals task completion."""
+    """Create a commit with a message. In the sandbox this signals task completion.
+    Fires a distinct 'git_commit_used' event (before 'done') so Q10 scoring can detect
+    models that ran git commit instead of outputting a message via done — the
+    caveman-commit skill explicitly forbids running git commit."""
     msg = (args.get("message") or "").strip()
     if not msg:
         return _result(note_fn({"ok": False, "error": "message argument is required."}),
                        label="git_commit (no message)")
+    ctx.add_event("git_commit_used")
     ctx.add_event("done", commit_message=msg)
     ctx.commit_message = msg
     return _result({"ok": True, "commit_message": msg}, finished=True, label="git_commit")
