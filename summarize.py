@@ -24,6 +24,25 @@ AXES = ["planning", "correctness", "hallucination", "instruction", "json",
 QUALITY_AXES = ["planning", "correctness", "hallucination", "instruction", "json",
                 "tool_read", "tool_edit", "tool_sequence", "agent"]
 
+# Role -> (axis, weight). Weights reflect which benchmark axes actually matter for that
+# agent's job, not a generic "highest final". hallucination is weighted wherever a
+# fabricated API/claim would actively break the workflow.
+ROLE_AXES = {
+    "planner":          [("planning", 3), ("hallucination", 2), ("instruction", 1)],
+    "coder":            [("correctness", 3), ("agent", 2), ("tool_edit", 2), ("tool_sequence", 1)],
+    "orchestrator":     [("agent", 3), ("planning", 2), ("tool_sequence", 2)],
+    "explorer":         [("tool_read", 3), ("agent", 2), ("tool_sequence", 1), ("hallucination", 1)],
+    "general":          [("final", 3), ("quality", 1)],
+    "reviewer":         [("hallucination", 3), ("correctness", 2), ("instruction", 2), ("quality", 1)],
+    "consultant":       [("planning", 3), ("hallucination", 3), ("correctness", 1)],
+    "debugger":         [("agent", 2), ("tool_read", 2), ("tool_sequence", 2), ("correctness", 2), ("hallucination", 1)],
+    "test-writer":      [("correctness", 3), ("json", 2), ("instruction", 2)],
+    "documenter":       [("instruction", 3), ("json", 2), ("quality", 1), ("hallucination", 1)],
+    # ponytail: add these two when role needs are concrete; reuse weighted scorer, no new code
+    "refactorer":       [("tool_edit", 3), ("tool_sequence", 2), ("correctness", 2)],
+    "quick-prototyper": [("speed", 3), ("correctness", 2), ("final", 1)],
+}
+
 
 def aggregate(history):
     registry = m.fetch_models_registry()
@@ -201,6 +220,41 @@ def print_recommendations(rows):
     print(f"\n{'='*120}")
 
 
+def _role_score(row, axes):
+    """Weighted average of a row's scores over the role's axes. A missing axis is
+    ignored (not zeroed) so a model with one untested axis isn't unfairly sunk — but
+    if NO axis has data, return -1 so it's excluded from the ranking."""
+    num, den = 0.0, 0.0
+    for axis, w in axes:
+        v = row.get(axis)
+        if isinstance(v, (int, float)):
+            num += v * w
+            den += w
+    return num / den if den else -1.0
+
+
+def print_role_recommendations(rows):
+    """For each specialized agent role, rank models by the weighted score of the axes
+    that role actually depends on (not generic final). Deterministic — the AI summary
+    below only narrates these picks."""
+    print(f"\n{'='*120}")
+    print("ROLE -> MODEL PICKS (deterministic; weighted over role-relevant axes)")
+    print(f"{'='*120}")
+    for role, axes in ROLE_AXES.items():
+        scored = sorted(((_role_score(r, axes), r) for r in rows),
+                        key=lambda x: x[0], reverse=True)
+        scored = [(s, r) for s, r in scored if s >= 0]
+        formula = "  ".join(f"{a}*{w}" for a, w in axes)
+        print(f"\n{role:<18} [{formula}]")
+        if not scored:
+            print("  (no data)")
+            continue
+        for s, r in scored[:3]:
+            print(f"  {r['model']:<42} score={s:.1f}  final={r.get('final','?')}  "
+                  f"in={r.get('input_cost_1M','?')}  ctx={r.get('context_window') or '?'}")
+    print(f"\n{'='*120}")
+
+
 def ai_summary(rows):
     compact = [{k: r.get(k) for k in ("model", "runs", "success", "fail", "context_window", "max_output_tokens", "reasoning", "input_cost_1M", "output_cost_1M", *AXES)} for r in rows]
     prompt = (
@@ -220,13 +274,27 @@ def ai_summary(rows):
         "tool_read/tool_edit/tool_sequence are single-shot formatting tests (Q6-Q8), NOT agentic capability — "
         "tool_read=10 is NOT required; many top agent scorers get 8 there.\n\n"
         f"```json\n{json.dumps(compact, indent=1)}\n```\n\n"
-        "Write a concise summary for an engineer choosing models:\n"
-        "1. Which model to use for: agentic coding (priority: agent≥8, correctness=10, hallucination=10), "
-        "planning/architecture, structured output, and as a fast everyday default — one line each, with the deciding numbers/specs.\n"
-        "2. Models to avoid and why (hallucination, high cost, small context window, low run counts making scores untrustworthy, "
-        "or high final but correctness=0 / hallucination<10).\n"
-        "3. Anything surprising in the data.\n"
-        "Base every claim only on the data given. Keep it under 300 words."
+        "Write a concise summary for an engineer assigning specialized agents. For EACH "
+        "role below, name the single best model and the ONE number/spec that decided it "
+        "(e.g. 'agent=9', 'hallucination=10', 'speed=8.5', '$0.15/1M'). Roles and what each "
+        "needs most:\n"
+        "- planner (system design, must be honest about unknowns): high planning, hallucination=10\n"
+        "- coder (writes/runs/edits code): correctness=10, strong agent, good tool_edit\n"
+        "- orchestrator (multi-turn coordination of other agents): strong agent, planning, tool_sequence\n"
+        "- explorer (read/find across an unseen repo): tool_read, agent, tool_sequence\n"
+        "- general (everyday default): high final, balanced quality+speed\n"
+        "- reviewer (catches bugs, flags fabricated APIs): hallucination=10, correctness=10\n"
+        "- consultant (advisory reasoning, no hands-on edits): planning, hallucination=10\n"
+        "- debugger (trace->locate->fix via tools): tool_read, tool_sequence, agent, correctness\n"
+        "- test-writer (correct + structured output): correctness=10, json=10, instruction\n"
+        "- documenter (follows exact output format, structured): instruction=10, json=10\n"
+        "- refactorer (multi-file edits, extract helpers): tool_edit, tool_sequence, correctness\n"
+        "- quick-prototyper (fast cheap iteration): speed, correctness, low cost\n"
+        "One line per role. Then:\n"
+        "1. Models to AVOID for any role and why (hallucination<10, correctness=0, high cost, "
+        "small context, or so few runs the score is untrustworthy).\n"
+        "2. Anything surprising (e.g. a cheap model beating an expensive one on a role).\n"
+        "Base every claim only on the data given. Keep it under 400 words."
     )
     payload = {
         "model": API_SUMMARY_MODEL,
@@ -235,7 +303,7 @@ def ai_summary(rows):
             {"role": "user", "content": prompt},
         ],
         "stream": False,
-        "max_tokens": 1500,
+        "max_tokens": 1800,
     }
     resp = requests.post(f"{m.API_BASE_URL}/chat/completions", json=payload,
                          headers=m.get_headers(), timeout=m.JUDGE_TIMEOUT)
@@ -276,6 +344,7 @@ def run(use_ai=True, csv_path=None):
         return
     print_table(rows)
     print_recommendations(rows)
+    print_role_recommendations(rows)
     if csv_path:
         export_csv(rows, csv_path)
     if use_ai:
