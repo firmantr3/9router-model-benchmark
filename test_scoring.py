@@ -426,13 +426,13 @@ def _hard_verbose(done_turn):
 # At the cap (16): no penalty, but past the efficiency bonus (>12) → 9.0
 assert score_agent_transcript_hard(_hard_verbose(16)) == 9.0, \
     score_agent_transcript_hard(_hard_verbose(16))
-# One turn over (17): 9 - 0.5×(1)² = 8.5
-assert score_agent_transcript_hard(_hard_verbose(17)) == 8.5, \
+# One turn over (17): 9 - 0.75×1 = 8.25, but scorer rounds to 1dp (banker's) → 8.2
+assert score_agent_transcript_hard(_hard_verbose(17)) == 8.2, \
     score_agent_transcript_hard(_hard_verbose(17))
-# GPT-4.1 analog (22 turns): 9 - 0.5×(6)² = 0.0 (exponential wipeout of a solver)
+# GPT-4.1 analog (22 turns): 9 - 0.75×6 = 4.5 (verbose solver keeps partial credit under linear)
 _v22 = _hard_verbose(22)
-assert score_agent_transcript_hard(_v22) == 0.0, score_agent_transcript_hard(_v22)
-# The same verbose run also drags planning to 0 (indirect axis hit, by design)
+assert score_agent_transcript_hard(_v22) == 4.5, score_agent_transcript_hard(_v22)
+# The same verbose run drags planning to 0 (planning base 4, penalty 4.5 → floored)
 assert _sas(_v22, "2")["planning"] == 0.0, _sas(_v22, "2")
 
 # Pristine repo → hidden tests fail

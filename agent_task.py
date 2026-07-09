@@ -21,8 +21,9 @@ import tempfile
 from agent_tools import ToolContext, execute_tool, _result, _materialise
 
 AGENT_TURN_LIMIT = int(os.getenv("AGENT_TURN_LIMIT", "50"))  # hard loop cap (run_agent_loop safety)
-AGENT_SOFT_CAP = int(os.getenv("AGENT_SOFT_CAP", "12"))       # v1: penalty threshold (>this → exponential)
+AGENT_SOFT_CAP = int(os.getenv("AGENT_SOFT_CAP", "12"))       # v1: penalty threshold (>this → linear penalty)
 AGENT_SOFT_CAP_HARD = int(os.getenv("AGENT_SOFT_CAP_HARD", "16"))  # v2 (hard): penalty threshold
+AGENT_TURN_PENALTY = float(os.getenv("AGENT_TURN_PENALTY", "0.75"))  # per turn over the soft cap
 AGENT_EFFICIENT_TURNS = 10  # v1: finishing within this earns efficiency bonus (+1)
 
 # The planted bugs: round_cents truncates instead of rounding (money.py) and
@@ -882,13 +883,12 @@ def _score_transcript(assistant_msgs, vfs_factory, msg_handler, test_runner, sof
     if edits_ok and finished_turn is not None and finished_turn <= efficient_turns:
         points += 1
     
-    # Apply exponential penalty for turns beyond the soft cap (12 v1 / 16 v2).
+    # Apply linear penalty for turns beyond the soft cap (12 v1 / 16 v2).
     actual_turns = len(events) if finished_turn is None else finished_turn
     if actual_turns > soft_cap:
-        # penalty = 0.5 * (turns_over ^ 2)
-        # e.g., 1 over = 0.5, 2 over = 2.0, 3 over = 4.5, etc.
+        # penalty = AGENT_TURN_PENALTY * turns_over  (linear; e.g. 0.75/turn)
         turns_over = actual_turns - soft_cap
-        penalty = 0.5 * (turns_over ** 2)
+        penalty = AGENT_TURN_PENALTY * turns_over
         points = max(0.0, points - penalty)
     
     total = round(min(points, 10.0), 1)
@@ -918,10 +918,10 @@ def _score_transcript(assistant_msgs, vfs_factory, msg_handler, test_runner, sof
     real_reads = [p for p in read_paths if p in all_files]
     if real_reads and len(real_reads) <= 5:  # focused, not reading everything
         p += 3
-    # Exponential penalty for exceeding the soft cap (mirrors agent-total penalty)
+    # Linear penalty for exceeding the soft cap (mirrors agent-total penalty)
     if actual_turns > soft_cap:
         turns_over = actual_turns - soft_cap
-        penalty = 0.5 * (turns_over ** 2)
+        penalty = AGENT_TURN_PENALTY * turns_over
         p = max(0.0, p - penalty)
     sub["planning"] = round(min(p, 10.0), 1)
 
