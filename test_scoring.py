@@ -396,4 +396,16 @@ assert set(staged_hard) == {"warehouse/ledger.py", "warehouse/main.py"}
 vfs_list = sorted(new_vfs_hard())
 assert len(vfs_list) >= 14, f"expected >= 14 files, got {len(vfs_list)}"
 
+# --- Inline CC fallback is Q5-only: prose "fix: ..." must not end Q3/Q4 ---
+_q4ctx = ToolContext(files={"app/money.py": "x"})  # staged=None → agent context
+d, fin, _ = _bash_ok(execute_tool("fix: rounding truncates cents in money.py", _q4ctx))
+assert fin is False and d["ok"] is False, (fin, d)
+assert any(e["type"] == "malformed" for e in _q4ctx.events)
+
+# Same text in commit context (staged set) still finishes via the fallback.
+_q5ctx = ToolContext(files={})
+_q5ctx.staged = {"app/money.py": {"old": "a", "new": "b"}}
+d, fin, _ = _bash_ok(execute_tool("fix: rounding truncates cents in money.py", _q5ctx))
+assert fin is True and d["commit_message"].startswith("fix:"), (fin, d)
+
 print("ok")
