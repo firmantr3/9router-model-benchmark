@@ -459,13 +459,16 @@ def execute_tool(text, ctx, extra_handlers=None):
 
     calls = _extract_tool_calls(text)
     if not calls:
-        # Check for inline CC commit message (Q5 fallback)
-        msg = _detect_commit_message(text)
-        if msg:
-            ctx.add_event("done", commit_message=msg)
-            ctx.commit_message = msg
-            return _result({"ok": True, "commit_message": msg}, finished=True,
-                           label="commit_message (inline)")
+        # Inline CC commit-message fallback — commit context (Q5) only. In
+        # Q3/Q4 a prose reply that happens to start "fix: ..." must NOT end
+        # the session; it gets the malformed nudge instead.
+        if ctx.staged is not None:
+            msg = _detect_commit_message(text)
+            if msg:
+                ctx.add_event("done", commit_message=msg)
+                ctx.commit_message = msg
+                return _result({"ok": True, "commit_message": msg}, finished=True,
+                               label="commit_message (inline)")
         ctx.add_event("malformed")
         return _result({"ok": False, "error": "No tool call found. Reply with exactly one JSON "
                         'object like {"tool": "...", "args": {}} and nothing else.'},
