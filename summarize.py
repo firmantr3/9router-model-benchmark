@@ -23,8 +23,6 @@ AXES = ["planning", "correctness", "hallucination", "instruction", "json",
 
 QUALITY_AXES = ["planning", "correctness", "hallucination", "instruction", "json",
                 "tool_read", "tool_edit", "tool_sequence", "agent"]
-# commit is a newer optional axis — included in quality when available,
-# but not required so existing records with 9 axes remain valid.
 _OPTIONAL_AXES = ["commit"]
 
 # Role -> (axis, weight). Weights reflect which benchmark axes actually matter for that
@@ -41,7 +39,6 @@ ROLE_AXES = {
     "debugger":         [("agent", 2), ("tool_read", 2), ("tool_sequence", 2), ("correctness", 2), ("hallucination", 1)],
     "test-writer":      [("correctness", 3), ("json", 2), ("instruction", 2)],
     "documenter":       [("instruction", 3), ("json", 2), ("quality", 1), ("hallucination", 1)],
-    # ponytail: add these two when role needs are concrete; reuse weighted scorer, no new code
     "refactorer":       [("tool_edit", 3), ("tool_sequence", 2), ("correctness", 2)],
     "quick-prototyper": [("speed", 3), ("correctness", 2), ("final", 1)],
 }
@@ -80,9 +77,8 @@ def aggregate(history):
         lats = [r["total_latency"] for r in runs if isinstance(r.get("total_latency"), (int, float))]
         row["avg_latency"] = sum(lats) / len(lats) if lats else None
         
-        row["verdict"] = e.get("best_verdict") or e.get("last_verdict") or ""
-        
-        # Fetch model metadata (context window, max output, reasoning capability, pricing)
+        row["verdict"] = ""
+        # Only fallback to manual scores if the model has zero recorded runs
         meta = m.get_model_metadata(model, lookup)
         
         row["context_window"] = meta.get("context_window") or e.get("context_window")
@@ -136,42 +132,28 @@ def print_table(rows):
     print("ALL-TIME RANKING (averages across recorded runs, sorted by avg final)")
     print(f"{'='*168}")
     print(f"{'Rank':<4} {'Model':<40} {'Runs':<5} {'S/F':<7} {'Plan':<5} {'Code':<5} {'Halluc':<7} "
-          f"{'Instr':<6} {'JSON':<5} {'TRead':<6} {'TEdit':<6} {'TSeq':<5} {'Agent':<6} {'Commit':<7} {'Qual':<6} {'Speed':<6} {'Final':<6} {'Verdict'}")
+          f"{'Instr':<6} {'JSON':<5} {'TRead':<6} {'TEdit':<6} {'TSeq':<5} {'Agent':<6} {'Commit':<7} {'Qual':<6} {'Speed':<6} {'Final':<6}")
     print(f"{'-'*168}")
     for i, r in enumerate(rows, 1):
         print(f"{i:<4} {r['model']:<40} {r['runs']:<5} {str(r['success']) + '/' + str(r['fail']):<7} "
               f"{fmt(r['planning']):<5} {fmt(r['correctness']):<5} {fmt(r['hallucination']):<7} "
               f"{fmt(r['instruction']):<6} {fmt(r['json']):<5} {fmt(r['tool_read']):<6} "
               f"{fmt(r['tool_edit']):<6} {fmt(r['tool_sequence']):<5} {fmt(r['agent']):<6} {fmt(r.get('commit')):<7} {fmt(r['quality']):<6} "
-              f"{fmt(r['speed']):<6} {fmt(r['final']):<6} {(r['verdict'] or '')[:60]}")
+              f"{fmt(r['speed']):<6} {fmt(r['final']):<6}")
     print(f"{'='*168}")
 
 
 def print_recommendations(rows):
-    """Deterministic agent-coding picks for tools like Kilo Code, Claude Code, Cursor.
-
-    Priority for agent coding:
-      1. agent — the only real multi-turn agentic test (explore hidden repo via tools,
-         follow import chains, make exact-match edits, run tests, react to errors)
-      2. correctness == 10 — subtly wrong code ships bugs confidently
-      3. hallucination == 10 — fabricated APIs waste turns and break workflows
-      4. tool_edit + tool_sequence — where agent coding spends most of its time
-      5. tool_read — formatting test, least important; many top agent scorers get 8 here
-
-    tool_read/tool_edit/tool_sequence are single-shot formatting tests (Q6-Q8), not
-    multi-turn agentic capability — the agent score (Q9) is the real discriminator.
-    """
+    """Deterministic agent-coding picks. All axes now derived from the multi-turn agent test."""
     def num(r, key):
         v = r.get(key)
         return v if isinstance(v, (int, float)) else -1
 
-    # Tier 1: fully qualified — strong agentic AND correct AND honest
     tier1 = [r for r in rows
              if num(r, "agent") >= 8
              and num(r, "correctness") == 10
              and num(r, "hallucination") == 10]
 
-    # Tier 2: strong agentic but has a correctness or hallucination gap — investigate
     tier2 = [r for r in rows
              if r not in tier1
              and num(r, "agent") >= 8
@@ -193,9 +175,9 @@ def print_recommendations(rows):
                 f"speed={r.get('speed','?')} ctx={ctx} in={r.get('input_cost_1M','?')}")
 
     print(f"\n{'='*120}")
-    print("AGENT CODING PICKS (deterministic — for Kilo Code, Claude Code, Cursor, etc.)")
+    print("AGENT CODING PICKS (deterministic — all axes from multi-turn agent test)")
     print(f"{'='*120}")
-    print("Priority: agent (multi-turn agentic) > correctness=10 > hallucination=10 >> tool_* (single-shot formatting only)")
+    print("Priority: agent > correctness=10 > hallucination=10 >> tool_*")
     print(f"{'-'*120}")
 
     if tier1:
@@ -210,7 +192,7 @@ def print_recommendations(rows):
         print("\n  No models fully qualify (agent≥8 AND correctness=10 AND hallucination=10).")
 
     if tier2:
-        print("\n⚠ STRONG AGENT BUT HAS A GAP (investigate before trusting):")
+        print("\n⚠ STRONG AGENT BUT HAS A GAP:")
         for i, r in enumerate(tier2[:6], 1):
             gaps = []
             if num(r, "correctness") < 10:
@@ -263,55 +245,51 @@ def print_role_recommendations(rows):
 def ai_summary(rows):
     compact = [{k: r.get(k) for k in ("model", "runs", "success", "fail", "context_window", "max_output_tokens", "reasoning", "input_cost_1M", "output_cost_1M", *AXES)} for r in rows]
     prompt = (
-        "Below are all-time averaged benchmark scores (0-10 per axis) and technical metadata for LLM models, collected over "
-        "multiple runs. Axes: planning (system design), correctness (code that passed executed tests), "
-        "hallucination (10 = honest about a fake API, 0 = fabricated), instruction (exact output format), "
-        "json (structured output), tool_read (locating a bug via a read_file tool call), "
-        "tool_edit (multi-file refactor via edit_file tool calls), "
-        "tool_sequence (correct read-then-edit tool call ordering), "
-        "agent (interactive multi-turn agentic session: explore an unseen repo via tool calls, "
-        "find and fix two planted bugs, verify with tests — the strongest signal for agentic coding), "
-        "speed (relative latency score 0-10), final (0.7*quality + 0.3*speed). "
+        "Below are all-time averaged benchmark scores (0-10 per axis) and technical metadata for LLM models. "
+        "All axes are derived from the multi-turn agentic coding test (no separate prompts). "
+        "Axes: planning (strategy: read-before-edit, turn efficiency), "
+        "correctness (hidden tests pass = bugs fixed), "
+        "hallucination (no fabricated file references), "
+        "instruction (follows protocol: uses done(), recovers from errors), "
+        "json (tool call formatting: valid JSON, no malformed turns), "
+        "tool_read/Edit/sequence (single-shot formatting), "
+        "agent (overall agentic score), commit (commit message quality), "
+        "speed (relative latency 0-10), final (0.7*quality + 0.3*speed). "
         "Metadata: context_window, max_output_tokens, reasoning capability (yes/no/?), input_cost_1M, output_cost_1M.\n\n"
-        "IMPORTANT priority for agent coding tools (Kilo Code, Claude Code, Cursor): "
-        "agent score is THE key discriminator — it's the only multi-turn agentic test. "
-        "correctness must be 10 (subtly wrong code ships bugs). hallucination must be 10 (fabricated APIs break workflows). "
-        "tool_read/tool_edit/tool_sequence are single-shot formatting tests (Q6-Q8), NOT agentic capability — "
-        "tool_read=10 is NOT required; many top agent scorers get 8 there.\n\n"
+        "IMPORTANT: agent score is the key discriminator. correctness=10 means bugs were actually fixed. "
+        "hallucination=10 means no fabricated references. "
+        "All axes are extracted from the same interactive agent session transcript.\n\n"
         f"```json\n{json.dumps(compact, indent=1)}\n```\n\n"
         "Write a concise summary for an engineer assigning specialized agents. For EACH "
-        "role below, name the single best model and the ONE number/spec that decided it "
-        "(e.g. 'agent=9', 'hallucination=10', 'speed=8.5', '$0.15/1M'). Roles and what each "
-        "needs most:\n"
-        "- planner (system design, must be honest about unknowns): high planning, hallucination=10\n"
-        "- coder (writes/runs/edits code): correctness=10, strong agent, good tool_edit\n"
-        "- orchestrator (multi-turn coordination of other agents): strong agent, planning, tool_sequence\n"
-        "- explorer (read/find across an unseen repo): tool_read, agent, tool_sequence\n"
-        "- general (everyday default): high final, balanced quality+speed\n"
-        "- reviewer (catches bugs, flags fabricated APIs): hallucination=10, correctness=10\n"
-        "- consultant (advisory reasoning, no hands-on edits): planning, hallucination=10\n"
-        "- debugger (trace->locate->fix via tools): tool_read, tool_sequence, agent, correctness\n"
-        "- test-writer (correct + structured output): correctness=10, json=10, instruction\n"
-        "- documenter (follows exact output format, structured): instruction=10, json=10\n"
-        "- refactorer (multi-file edits, extract helpers): tool_edit, tool_sequence, correctness\n"
-        "- quick-prototyper (fast cheap iteration): speed, correctness, low cost\n"
+        "role below, name the single best model and the ONE number/spec that decided it. Roles and what each needs most:\n"
+        "- planner (strategy): planning, hallucination=10\n"
+        "- coder (writes/runs/edits): correctness=10, agent, tool_edit\n"
+        "- orchestrator (multi-turn coordination): agent, planning, tool_sequence\n"
+        "- explorer (read/search unseen repo): tool_read, agent, tool_sequence\n"
+        "- general (everyday default): high final, balanced\n"
+        "- reviewer (catches bugs): hallucination=10, correctness=10\n"
+        "- consultant (advisory, no edits): planning, hallucination=10\n"
+        "- debugger (trace→locate→fix): tool_read, tool_sequence, agent, correctness\n"
+        "- test-writer (correct + structured): correctness=10, json=10, instruction\n"
+        "- documenter (exact format): instruction=10, json=10\n"
+        "- refactorer (multi-file edits): tool_edit, tool_sequence, correctness\n"
+        "- quick-prototyper (fast iteration): speed, correctness, low cost\n"
         "One line per role. Then:\n"
-        "1. Models to AVOID for any role and why (hallucination<10, correctness=0, high cost, "
-        "small context, or so few runs the score is untrustworthy).\n"
-        "2. Anything surprising (e.g. a cheap model beating an expensive one on a role).\n"
+        "1. Models to AVOID and why (hallucination<10, correctness=0, high cost, small context).\n"
+        "2. Anything surprising (e.g. cheap model beating expensive one on agent score).\n"
         "Base every claim only on the data given. Keep it under 400 words."
     )
     payload = {
         "model": API_SUMMARY_MODEL,
         "messages": [
-            {"role": "system", "content": "You are a pragmatic engineering advisor. " + m.IGNORE_INJECTED_PERSONA},
+            {"role": "system", "content": "You are a pragmatic engineering advisor."},
             {"role": "user", "content": prompt},
         ],
         "stream": False,
         "max_tokens": 1800,
     }
     resp = requests.post(f"{m.API_BASE_URL}/chat/completions", json=payload,
-                         headers=m.get_headers(), timeout=m.JUDGE_TIMEOUT)
+                         headers=m.get_headers(), timeout=120)
     resp.raise_for_status()
     return resp.json()["choices"][0]["message"]["content"]
 
@@ -322,10 +300,10 @@ def export_csv(rows, filename):
     fieldnames = [
         "model", "runs", "success", "fail",
         "planning", "correctness", "hallucination", "instruction", "json",
-        "tool_read", "tool_edit", "tool_sequence", "agent",
+        "tool_read", "tool_edit", "tool_sequence", "agent", "commit",
         "quality", "speed", "final",
         "context_window", "max_output_tokens", "reasoning",
-        "input_cost_1M", "output_cost_1M", "verdict"
+        "input_cost_1M", "output_cost_1M"
     ]
     try:
         # Create parent directories if they don't exist

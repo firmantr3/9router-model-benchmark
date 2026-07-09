@@ -123,8 +123,8 @@ python summarize.py --csv
 | File Path | Role |
 |---|---|
 | `summarize.py` | Aggregates all-time runs and prints deterministic/AI role recommendations. |
-| `main.py` | Main test runner driving the 9-part benchmark and local tool loop sandbox. |
-| `tool_scoring.py` | Holds deterministic validation logic for Q6, Q7, and Q8 tool formatting. |
+| `main.py` | Main test runner driving the 5-part benchmark (Q1–Q3 single-shot tool formatting + Q4 agent loop + Q5 commit loop) and local tool sandbox. |
+| `tool_scoring.py` | Holds deterministic validation logic for Q1, Q2, and Q3 tool formatting. |
 
 ---
 

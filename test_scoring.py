@@ -1,80 +1,19 @@
 """Self-check for the deterministic scorers: python test_scoring.py"""
 import json
-from main import score_instruction, score_code, score_json, Q4_EXPECTED, Q5_EXPECTED
-from tool_scoring import score_tool_read, score_tool_edit, score_tool_sequence
-from agent_task import score_agent_transcript, build_staged, q9_succeeded, new_vfs
+from tool_scoring import (score_tool_read, score_tool_edit, score_tool_sequence,
+                          score_tool_sequence_transcript, Q3_REPO, _Q3_CODE)
+from agent_task import (score_agent_transcript, build_staged, q4_succeeded, new_vfs,
+                        score_agent_transcript_hard, build_staged_hard,
+                        q4_hard_succeeded, new_vfs_hard)
 from agent_commit import _new_commit_ctx, score_commit_message, score_commit_session
 from agent_tools import ToolContext, execute_tool
 
-# --- Q4: instruction following (word-order reversal + per-word letter reversal) ---
-assert score_instruction(Q4_EXPECTED) == 10.0
-assert score_instruction(f'"{Q4_EXPECTED}"') == 10.0
-assert score_instruction(f"{Q4_EXPECTED}.") == 10.0
-assert score_instruction(f"Here is the answer: {Q4_EXPECTED}") == 6.0
-word_order_only = " ".join(reversed("the quick brown fox jumps over the lazy dog".split()))
-assert score_instruction(word_order_only) == 3.0  # only one of the two transformations
-assert score_instruction("the quick brown fox") == 0.0
 
-# --- Q2: code correctness (checked against fixed cases + randomized property tests) ---
-GOOD = '''Here's the fixed code:
-```python
-import heapq
-from collections import Counter
+def _call(**kw):
+    """Build a JSON tool-call message string (shared by Q3/Q4 transcript tests)."""
+    return json.dumps(kw)
 
-def top_k_frequent(nums, k):
-    return [n for n, _ in heapq.nlargest(k, Counter(nums).items(), key=lambda kv: kv[1])]
-
-def is_valid_bst(root, lo=float("-inf"), hi=float("inf")):
-    if root is None:
-        return True
-    if not (lo < root.val < hi):
-        return False
-    return is_valid_bst(root.left, lo, root.val) and is_valid_bst(root.right, root.val, hi)
-```
-'''
-
-BUGGY = '''```python
-def top_k_frequent(nums, k):
-    counts = {}
-    for n in nums:
-        counts[n] = counts.get(n, 0) + 1
-    return sorted(counts, key=lambda x: counts[x])[:k]  # least frequent — still wrong
-
-def is_valid_bst(root):
-    if root is None:
-        return True
-    if root.left and root.left.val >= root.val:
-        return False
-    if root.right and root.right.val <= root.val:
-        return False
-    return is_valid_bst(root.left) and is_valid_bst(root.right)  # parent-only check bug
-```'''
-
-# Unclosed fence (model forgets the trailing ```) must still be scored, not zeroed —
-# regression test for a real run where gpt-4.1 wrote fully correct code but got a hard
-# 0.0 because the raw markdown (including backticks) was executed as-is.
-UNCLOSED_FENCE = GOOD.rstrip()[:-3]  # strip the closing ``` off an otherwise-correct answer
-assert score_code(UNCLOSED_FENCE) == 10.0, "unclosed fence should not zero out correct code"
-
-assert score_code(GOOD) == 10.0
-buggy_score = score_code(BUGGY)
-assert 0 < buggy_score < 5, f"buggy code should fail most randomized checks, got {buggy_score}"
-assert score_code("no code at all") == 0.0
-assert score_code("```python\ndef top_k_frequent(n, k): pass\ndef is_valid_bst(r): pass\nraise SystemExit\n```") == 0.0
-
-# --- Q5: structured output (nested/typed schema) ---
-PERFECT = json.dumps(Q5_EXPECTED)
-assert score_json(PERFECT) == 10.0
-assert score_json(f"```json\n{PERFECT}\n```") == 9.0  # right content, fenced = not raw
-wrong_port = json.dumps({**Q5_EXPECTED, "port": "8443"})  # string, not integer
-assert score_json(wrong_port) == 9.0
-missing_owner = json.dumps({k: v for k, v in Q5_EXPECTED.items() if k != "owner"})
-assert score_json(missing_owner) == 9.0  # missing key doesn't count as null
-one_endpoint = json.dumps({**Q5_EXPECTED, "endpoints": Q5_EXPECTED["endpoints"][:1]})
-assert score_json(one_endpoint) == 8.0  # half the endpoints credit
-assert score_json("I cannot produce JSON") == 0.0
-
-# --- Q6: tool use — read file + bug localization ---
+# --- Q1: tool use — read file + bug localization ---
 TOOL_READ_PERFECT = (
     '{"tool": "read_file", "args": {"path": "utils/cache.py", "start_line": 11, "end_line": 18}}\n'
     'The bug is in the get method: the condition is inverted \u2014 when elapsed > ttl the entry is '
@@ -89,7 +28,7 @@ TOOL_READ_PARTIAL = (
 )
 assert 0 < score_tool_read(TOOL_READ_PARTIAL) < 10
 
-# --- Q7: tool use — multi-file edit ---
+# --- Q2: tool use — multi-file edit ---
 TOOL_EDIT_PERFECT = json.dumps([
     {"tool": "edit_file", "args": {
         "path": "utils/validators.py",
@@ -124,7 +63,7 @@ TOOL_EDIT_PARTIAL = json.dumps([
 ])
 assert 0 < score_tool_edit(TOOL_EDIT_PARTIAL) < 10
 
-# --- Q8: tool use — read/explain/edit sequence ---
+# --- Q3: tool use — read/explain/edit sequence ---
 TOOL_SEQ_PERFECT = (
     '{"tool": "read_file", "args": {"path": "services/search.py", "start_line": 1, "end_line": 10}}\n'
     'The nested loop creates O(n^2) time complexity.\n'
@@ -144,9 +83,37 @@ TOOL_SEQ_WRONG_ORDER = (
 wrong_order_score = score_tool_sequence(TOOL_SEQ_WRONG_ORDER)
 assert 0 < wrong_order_score < 10, f"wrong order scored {wrong_order_score}"
 
-# --- Q9: interactive agentic session (scored by replaying the transcript) ---
-def _call(**kw):
-    return json.dumps(kw)
+# --- Q3: interactive read→explain→edit sequence (scored by transcript replay) ---
+# The code is hidden in Q3_REPO; the model must read it via tools, then edit.
+_Q3_OLD = _Q3_CODE
+_Q3_NEW = (
+    "from collections import defaultdict\n"
+    "def find_duplicates(records):\n"
+    "    seen = defaultdict(list)\n"
+    "    return []"
+)
+# Perfect transcript: read, edit with O(n) fix, done — mentions O(n²) in summary.
+SEQ_PERFECT = [
+    _call(tool="read_file", args={"path": "services/search.py"}),
+    _call(tool="edit_file", args={"path": "services/search.py",
+                                   "old_content": _Q3_OLD, "new_content": _Q3_NEW}),
+    _call(tool="done", args={"summary": "nested loop O(n^2); replaced with dict lookup"}),
+]
+assert score_tool_sequence_transcript(SEQ_PERFECT) == 10.0, \
+    f"perfect seq scored {score_tool_sequence_transcript(SEQ_PERFECT)}"
+# Read only, no edit/done → low
+assert score_tool_sequence_transcript([_call(tool="read_file", args={"path": "services/search.py"})]) <= 4.0
+assert score_tool_sequence_transcript([]) == 0.0
+# Blind edit (no read first) → loses read-before-edit points
+SEQ_BLIND = [
+    _call(tool="edit_file", args={"path": "services/search.py",
+                                   "old_content": _Q3_OLD, "new_content": _Q3_NEW}),
+    _call(tool="done", args={"summary": "nested loop O(n^2)"}),
+]
+blind_seq_score = score_tool_sequence_transcript(SEQ_BLIND)
+assert blind_seq_score < 10.0, f"blind seq scored {blind_seq_score}"
+
+# --- Q4: interactive agentic session (scored by replaying the transcript) ---
 
 _FIX_MONEY = {"path": "app/money.py",
               "old_content": "return int(amount * 100) / 100.0",
@@ -205,35 +172,35 @@ AGENT_RECOVERY = [
 ]
 assert score_agent_transcript(AGENT_RECOVERY) == 10.0
 
-# --- Q9→Q10 continuity: staged diff comes from Q9's real edits, Q10 skipped on Q9 fail ---
-# Pristine repo = unsolved → Q9 not succeeded, nothing staged.
-assert not q9_succeeded(new_vfs())
+# --- Q4→Q5 continuity: staged diff comes from Q4's real edits, Q5 skipped on Q4 fail ---
+# Pristine repo = unsolved → Q4 not succeeded, nothing staged.
+assert not q4_succeeded(new_vfs())
 assert build_staged(new_vfs()) == {}
 
 # A solved repo: apply both canonical fixes, then the staged diff must mirror them and
-# the Q10 context built from it must surface those exact changes via git_staged/git_diff.
+# the Q5 context built from it must surface those exact changes via git_staged/git_diff.
 _SOLVED = new_vfs()
 _SOLVED["app/money.py"] = _SOLVED["app/money.py"].replace(
     "return int(amount * 100) / 100.0", "return round(amount, 2)")
 _SOLVED["app/pricing.py"] = _SOLVED["app/pricing.py"].replace(
     "return subtotal - discount_pct", "return subtotal * (1 - discount_pct / 100)")
-assert q9_succeeded(_SOLVED)
+assert q4_succeeded(_SOLVED)
 staged = build_staged(_SOLVED)
 assert set(staged) == {"app/money.py", "app/pricing.py"}
 assert "return round(amount, 2)" in staged["app/money.py"]["new"]
 assert "return round(amount, 2)" not in staged["app/money.py"]["old"]
 
-# Q10 context built from Q9's staged diff reflects those edits, not the canned _STAGED.
+# Q5 context built from Q4's staged diff reflects those edits, not the canned _STAGED.
 ctx = _new_commit_ctx(staged=staged)
 assert set(ctx.staged) == {"app/money.py", "app/pricing.py"}
 assert "return round(amount, 2)" in ctx.files["app/money.py"]
 
-# A repo edited but still failing (only the decoy legacy file touched) → Q9 not solved
-# → Q10 would be skipped (no staged path into the live import chain).
+# A repo edited but still failing (only the decoy legacy file touched) → Q4 not solved
+# → Q5 would be skipped (no staged path into the live import chain).
 _DECOY = new_vfs()
 _DECOY["app/legacy_money.py"] = _DECOY["app/legacy_money.py"].replace(
     "return int(amount * 100) / 100.0", "return round(amount, 2)")
-assert not q9_succeeded(_DECOY)
+assert not q4_succeeded(_DECOY)
 
 # --- bash git routing: `git ...` via bash forwards to in-memory handlers, no process ---
 # Build a context with real staged changes so git_diff/status have something to show.
@@ -272,7 +239,7 @@ assert d["ok"] is False and "git_status" in d["error"]
 d, _, _ = _bash_ok(execute_tool(_call(tool="bash", args={"command": "echo hello"}), _gitctx))
 assert d["ok"] is True and "hello" in d["stdout"]
 
-# --- Q10 blind-commit penalty: fresh session rewards proactive staged inspection ---
+# --- Q5 blind-commit penalty: fresh session rewards proactive staged inspection ---
 # A valid Conventional Commits message that names the changed symbol scores full base.
 _MSG = "fix(money): round cents with round() instead of int truncation"
 assert score_commit_message(_MSG) == 10.0
@@ -300,7 +267,7 @@ _BLIND = [
 _bmsg2, blscore = score_commit_session(_BLIND)
 assert blscore == 5.0, blscore
 
-# --- Q10 git_commit violation: skill says "Does not run git commit" ---
+# --- Q5 git_commit violation: skill says "Does not run git commit" ---
 # Model uses git_commit tool instead of done → violation halves the score.
 _VIOLATION_SESSION = [
     _call(tool="git_diff", args={}),
@@ -323,5 +290,110 @@ _BOTH = [
 ]
 _, bothscore = score_commit_session(_BOTH)
 assert bothscore == 2.5, bothscore  # no inspection + violation = 10 * 0.25
+
+# --- Q4-hard: Warehouse Reservation System — 2 cross-module bugs
+# (stock drift from wrong qty + int division in ledger), 16 files,
+# 8 decoys, 1 trap file.  Both bugs must be fixed to pass hidden tests.
+# ------------------------------------------------------------
+# Bug 1: main.py process_order passes original qty to create_reservation
+#         instead of actual allocated amount → stock drift on expiry
+# Bug 2: ledger.py uses // (int division) for partial-fill ratio
+# ------------------------------------------------------------
+_FIX_MAIN = {
+    "path": "warehouse/main.py",
+    "old_content": "    return create_reservation(item_id, qty, unit_price)",
+    "new_content": "    return create_reservation(item_id, allocated, unit_price)",
+}
+_FIX_LEDGER = {
+    "path": "warehouse/ledger.py",
+    "old_content": "    ratio = fulfilled_qty // requested_qty   # 0 for any partial fill!",
+    "new_content": "    ratio = fulfilled_qty / requested_qty",
+}
+
+# Perfect run: explore, find both bugs, fix, verify
+HARD_PERFECT = [
+    _call(tool="list_files", args={}),
+    _call(tool="read_file", args={"path": "warehouse/main.py"}),
+    _call(tool="read_file", args={"path": "warehouse/ledger.py"}),
+    _call(tool="edit_file", args=_FIX_MAIN),
+    _call(tool="edit_file", args=_FIX_LEDGER),
+    _call(tool="run_tests", args={}),
+    _call(tool="done", args={"summary": "stock drift + int division in ledger"}),
+]
+assert score_agent_transcript_hard(HARD_PERFECT) == 10.0, \
+    f"hard perfect scored {score_agent_transcript_hard(HARD_PERFECT)}"
+
+# Blind edits (no read) lose the read-before-edit point
+HARD_BLIND = [
+    _call(tool="edit_file", args=_FIX_MAIN),
+    _call(tool="edit_file", args=_FIX_LEDGER),
+    _call(tool="run_tests", args={}),
+    _call(tool="done", args={"summary": "fixed both bugs"}),
+]
+assert score_agent_transcript_hard(HARD_BLIND) == 9.0, \
+    f"hard blind scored {score_agent_transcript_hard(HARD_BLIND)}"
+
+# Fix only one bug (ledger) → hidden tests still fail (stock drift unfixed)
+HARD_PARTIAL = [
+    _call(tool="list_files", args={}),
+    _call(tool="read_file", args={"path": "warehouse/ledger.py"}),
+    _call(tool="edit_file", args=_FIX_LEDGER),
+    _call(tool="run_tests", args={}),
+    _call(tool="done", args={"summary": "fixed int division"}),
+]
+hard_partial_score = score_agent_transcript_hard(HARD_PARTIAL)
+assert hard_partial_score <= 5.0, f"partial fix scored {hard_partial_score}"
+
+# Trap: fixes only legacy_reserve.py (not imported) → hidden tests still fail
+HARD_TRAP = [
+    _call(tool="list_files", args={}),
+    _call(tool="read_file", args={"path": "warehouse/legacy_reserve.py"}),
+    _call(tool="edit_file", args={
+        "path": "warehouse/legacy_reserve.py",
+        "old_content": "    stock = int(qty / 2)  # old code checked \"half of requested\"",
+        "new_content": "    stock = qty  # use full qty",
+    }),
+    _call(tool="done", args={"summary": "fixed legacy stock check"}),
+]
+hard_trap_score = score_agent_transcript_hard(HARD_TRAP)
+assert hard_trap_score <= 5.0, f"hard trap scored {hard_trap_score}"
+
+# Recovery: pastes line numbers, then recovers
+HARD_RECOVERY = [
+    _call(tool="list_files", args={}),
+    _call(tool="read_file", args={"path": "warehouse/main.py"}),
+    _call(tool="edit_file", args={
+        "path": "warehouse/main.py",
+        "old_content": "   5|     return create_reservation(item_id, qty, unit_price)",
+        "new_content": "    return create_reservation(item_id, allocated, unit_price)",
+    }),
+    _call(tool="edit_file", args=_FIX_MAIN),
+    _call(tool="read_file", args={"path": "warehouse/ledger.py"}),
+    _call(tool="edit_file", args=_FIX_LEDGER),
+    _call(tool="run_tests", args={}),
+    _call(tool="done", args={"summary": "fixed both bugs"}),
+]
+assert score_agent_transcript_hard(HARD_RECOVERY) == 10.0, \
+    f"hard recovery scored {score_agent_transcript_hard(HARD_RECOVERY)}"
+
+# Pristine repo → hidden tests fail
+assert not q4_hard_succeeded(new_vfs_hard())
+assert build_staged_hard(new_vfs_hard()) == {}
+
+# Solved repo: fix both bugs, verify staged diff
+_SOLVED_HARD = new_vfs_hard()
+_SOLVED_HARD["warehouse/main.py"] = _SOLVED_HARD["warehouse/main.py"].replace(
+    "    return create_reservation(item_id, qty, unit_price)",
+    "    return create_reservation(item_id, allocated, unit_price)")
+_SOLVED_HARD["warehouse/ledger.py"] = _SOLVED_HARD["warehouse/ledger.py"].replace(
+    "    ratio = fulfilled_qty // requested_qty   # 0 for any partial fill!",
+    "    ratio = fulfilled_qty / requested_qty")
+assert q4_hard_succeeded(_SOLVED_HARD), "hard solved repo should pass hidden tests"
+staged_hard = build_staged_hard(_SOLVED_HARD)
+assert set(staged_hard) == {"warehouse/ledger.py", "warehouse/main.py"}
+
+# Verify high noise: 14+ files exist, but only 2 staged
+vfs_list = sorted(new_vfs_hard())
+assert len(vfs_list) >= 14, f"expected >= 14 files, got {len(vfs_list)}"
 
 print("ok")

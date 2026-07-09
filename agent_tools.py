@@ -1,4 +1,4 @@
-"""Shared tool implementations for interactive agent sessions (Q9, Q10, …).
+"""Shared tool implementations for interactive agent sessions (Q4, Q5, …).
 
 Every tool handler receives a ToolContext and an args dict and returns
 (result_json_str: str, finished: bool, label: str).
@@ -26,13 +26,13 @@ class ToolContext:
 
     def __init__(self, files=None):
         # Use the same dict reference — edits (edit_file) must propagate back
-        # to the caller's vfs for scoring (Q9 replay).
+        # to the caller's vfs for scoring (Q4 replay).
         self.files = files if files else {}
         self.events = []  # event log for scoring
         # Optional fields set by question-specific setup
         self.skills_dir = None    # Path to ./skills/
         self.staged = None        # dict path → {"old": …, "new": …}
-        self.commit_message = None  # set by done() in Q10
+        self.commit_message = None  # set by done() in Q5
 
     def add_event(self, typ, **kw):
         self.events.append({"type": typ, **kw})
@@ -84,8 +84,28 @@ def _read_file(ctx, args, note_fn):
                                 "Use list_files to see what exists."}),
                        label=f"read_file {path} (missing)")
     ctx.add_event("read", path=path)
-    return _result(note_fn({"ok": True, "path": path, "content": _numbered(ctx.files[path])}),
-                   label=f"read_file {path}")
+    content = ctx.files[path]
+    
+    # Extract imports and function/class definitions for quick overview
+    lines = content.split("\n")
+    imports = []
+    definitions = []
+    for i, line in enumerate(lines, 1):
+        stripped = line.strip()
+        if stripped.startswith("import ") or stripped.startswith("from "):
+            imports.append({"line": i, "content": stripped})
+        elif stripped.startswith("def ") or stripped.startswith("class "):
+            defs = stripped.split("(")[0].replace("def ", "").replace("class ", "")
+            definitions.append({"line": i, "name": defs})
+    
+    result = {
+        "ok": True, 
+        "path": path, 
+        "content": _numbered(content),
+        "imports": imports,
+        "definitions": definitions,
+    }
+    return _result(note_fn(result), label=f"read_file {path}")
 
 
 def _grep(ctx, args, note_fn):
@@ -103,9 +123,19 @@ def _grep(ctx, args, note_fn):
     for path, content in sorted(ctx.files.items()):
         if file_filter and path != file_filter:
             continue
-        for i, line in enumerate(content.split("\n"), 1):
+        lines = content.split("\n")
+        for i, line in enumerate(lines, 1):
             if compiled.search(line):
-                matches.append({"file": path, "line": i, "content": line})
+                # Include context: surrounding 1 line above/below for brevity
+                context_before = lines[i-2] if i > 1 else ""
+                context_after = lines[i] if i < len(lines) else ""
+                matches.append({
+                    "file": path,
+                    "line": i,
+                    "content": line,
+                    "context_before": context_before,
+                    "context_after": context_after,
+                })
     ctx.add_event("grep")
     return _result(note_fn({"ok": True, "matches": matches, "count": len(matches)}),
                    label=f"grep {pattern}")
@@ -186,9 +216,18 @@ def _bash(ctx, args, note_fn):
         stdout = proc.stdout[-2000:] if len(proc.stdout) > 2000 else proc.stdout
         stderr = proc.stderr[-2000:] if len(proc.stderr) > 2000 else proc.stderr
         ctx.add_event("bash", exit_code=proc.returncode)
-        return _result(note_fn({
-            "ok": True, "stdout": stdout, "stderr": stderr, "exit_code": proc.returncode,
-        }), label=f"bash (exit={proc.returncode})")
+        result = {"ok": True, "stdout": stdout, "stderr": stderr, "exit_code": proc.returncode}
+        # nudge: bash here can't see tests/ and has no python env wired up — the
+        # dedicated tools already cover what models reach for via shell. Tell them
+        # once so they stop burning turns rediscovering this.
+        note_fn(result)
+        result["hint"] = (
+            "bash is sandboxed: tests/ is excluded from this view and there is no "
+            "guaranteed python interpreter. Prefer the dedicated tools — run_tests "
+            "to execute the suite, list_files/read_file/grep to navigate, edit_file "
+            "to patch. Avoid further bash calls unless strictly necessary."
+        )
+        return _result(result, label=f"bash (exit={proc.returncode})")
     except subprocess.TimeoutExpired:
         return _result(note_fn({"ok": False, "error": "command timed out (15s)"}),
                        label="bash (timeout)")
@@ -256,7 +295,7 @@ def _done(ctx, args, note_fn):
     commit_msg = (args.get("commit_message") or "").strip()
     summary = (args.get("summary") or "").strip()
 
-    # Q10 context: staged changes present, require commit_message
+    # Q5 context: staged changes present, require commit_message
     if ctx.staged is not None:
         if not commit_msg:
             found = {k: v for k, v in args.items() if k not in ("commit_message",)}
@@ -268,7 +307,7 @@ def _done(ctx, args, note_fn):
         ctx.commit_message = commit_msg
         return _result({"ok": True, "commit_message": commit_msg}, finished=True, label="done")
 
-    # Q9 context: any call finishes
+    # Q4 context: any call finishes
     if commit_msg:
         ctx.add_event("done", commit_message=commit_msg)
         ctx.commit_message = commit_msg
@@ -345,7 +384,7 @@ def _git_status(ctx, args, note_fn):
 
 def _git_commit(ctx, args, note_fn):
     """Create a commit with a message. In the sandbox this signals task completion.
-    Fires a distinct 'git_commit_used' event (before 'done') so Q10 scoring can detect
+    Fires a distinct 'git_commit_used' event (before 'done') so Q5 scoring can detect
     models that ran git commit instead of outputting a message via done — the
     caveman-commit skill explicitly forbids running git commit."""
     msg = (args.get("message") or "").strip()
@@ -420,7 +459,7 @@ def execute_tool(text, ctx, extra_handlers=None):
 
     calls = _extract_tool_calls(text)
     if not calls:
-        # Check for inline CC commit message (Q10 fallback)
+        # Check for inline CC commit message (Q5 fallback)
         msg = _detect_commit_message(text)
         if msg:
             ctx.add_event("done", commit_message=msg)

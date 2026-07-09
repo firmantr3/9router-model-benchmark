@@ -1,10 +1,10 @@
-"""Q10 interactive commit-message generation: the model receives a Q10 prompt
+"""Q5 interactive commit-message generation: the model receives a Q5 prompt
 that invokes the /caveman-commit skill, instructs it to read the skill and inspect
 staged changes, and forbids git_commit (skill boundary). It must explore skills,
 inspect staged changes via git tools, and produce a Conventional Commits message.
 
 All tool implementations live in agent_tools — this module only owns the
-Q10-specific context setup, the commit-message scorer, and the interaction loop.
+Q5-specific context setup, the commit-message scorer, and the interaction loop.
 """
 import json
 import os
@@ -59,7 +59,7 @@ def _used_git_commit(events):
 # Deterministic scorer — reused by main.py
 # ---------------------------------------------------------------------------
 def score_commit_message(response_text):
-    """Deterministic Q10 score 0-10:
+    """Deterministic Q5 score 0-10:
     - 0 if no commit message found (no code block containing a CC subject line)
     - 4 pts: subject line matches Conventional Commits format
     - 2 pts: subject ≤72 chars
@@ -110,9 +110,9 @@ _STAGED = {
 
 
 def _new_commit_ctx(staged=None):
-    """Build the ToolContext for a Q10 session. *staged* (from Q9's actual edits) takes
+    """Build the ToolContext for a Q5 session. *staged* (from Q4's actual edits) takes
     precedence over the canned _STAGED diff so the commit message reflects what the model
-    really changed in Q9; None falls back to _STAGED for standalone replay/scoring."""
+    really changed in Q4; None falls back to _STAGED for standalone replay/scoring."""
     if staged is None:
         staged = _STAGED
     files = {p: ch["new"] for p, ch in staged.items()}
@@ -171,13 +171,13 @@ def score_commit_session(assistant_msgs):
 
 
 def run_commit_loop(model_name, messages, stream_fn, timeout, staged=None, log_fn=None):
-    """Multi-turn interactive session for Q10.
+    """Multi-turn interactive session for Q5.
     stream_fn is _stream_turn from main (injected to avoid circular import).
-    staged is the Q9-derived {path: {"old","new"}} diff (None = canned _STAGED for
+    staged is the Q4-derived {path: {"old","new"}} diff (None = canned _STAGED for
     standalone use). log_fn, if given, is called per turn to record tool input/output.
     Returns (turns, commit_message, score, error, violated).
 
-    Q10 starts a fresh session (no Q1–Q9 history), so the model must proactively
+    Q5 starts a fresh session (no Q1–Q4 history), so the model must proactively
     inspect staged changes via git tools before writing the commit message. Penalties:
     - blind commit (no staged inspection): base * 0.5
     - git_commit violation (skill says don't run git commit): base * 0.5 (stacks)
@@ -189,7 +189,7 @@ def run_commit_loop(model_name, messages, stream_fn, timeout, staged=None, log_f
     session_events = []  # shared across turns so inspection is detectable pre-commit
 
     for turn_no in range(1, COMMIT_TURN_LIMIT + 1):
-        print(f"\n  Q10 turn {turn_no}/{COMMIT_TURN_LIMIT}: waiting (timeout {timeout}s)...",
+        print(f"\n  Q5 turn {turn_no}/{COMMIT_TURN_LIMIT}: waiting (timeout {timeout}s)...",
               end=" ", flush=True)
         messages.append({"role": "user", "content": prompt})
         turn = stream_fn(model_name, messages)
@@ -202,7 +202,7 @@ def run_commit_loop(model_name, messages, stream_fn, timeout, staged=None, log_f
         print(f"✓ {label} ({turn['latency']:.2f}s)")
         if log_fn:
             log_fn(model_name, turn["response"], result_json, finished, label)
-        turns.append({"question": 10, "agent": True, "prompt": prompt,
+        turns.append({"question": 5, "agent": True, "prompt": prompt,
                       "inspected": _inspected_staged(session_events), **turn})
         if finished:
             result_data = json.loads(result_json)
