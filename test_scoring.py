@@ -397,6 +397,44 @@ HARD_RECOVERY = [
 assert score_agent_transcript_hard(HARD_RECOVERY) == 10.0, \
     f"hard recovery scored {score_agent_transcript_hard(HARD_RECOVERY)}"
 
+# --- Q4 soft cap: turns > AGENT_SOFT_CAP_HARD(16) incur exponential penalty ---
+# A perfect solver done at turn 7 earns 10.0 (HARD_PERFECT above). Padding with
+# redundant read_file calls on real decoy files inflates the turn count without
+# touching correctness/discipline, isolating the turn-count penalty.
+from agent_task import AGENT_SOFT_CAP_HARD, score_agent_subaxes as _sas  # noqa: E402
+assert AGENT_SOFT_CAP_HARD == 16, AGENT_SOFT_CAP_HARD
+_DECOYS = ("warehouse/stock.py", "warehouse/reserve.py", "warehouse/cleanup.py",
+           "warehouse/config.py", "warehouse/db.py", "warehouse/auth.py",
+           "warehouse/logging.py", "warehouse/metrics.py", "warehouse/models.py",
+           "warehouse/notify.py", "warehouse/reports.py", "warehouse/legacy_reserve.py")
+
+def _hard_verbose(done_turn):
+    """Perfect v2 solver padded with redundant decoy reads so `done` lands at done_turn.
+    Base shape (7 turns): list + read(main) + read(ledger) + edit + edit + tests + done."""
+    pad = done_turn - 7
+    reads = [_call(tool="read_file", args={"path": _DECOYS[i % len(_DECOYS)]})
+             for i in range(max(0, pad))]
+    return ([_call(tool="list_files", args={}),
+             _call(tool="read_file", args={"path": "warehouse/main.py"}),
+             _call(tool="read_file", args={"path": "warehouse/ledger.py"})]
+            + reads +
+            [_call(tool="edit_file", args=_FIX_MAIN),
+             _call(tool="edit_file", args=_FIX_LEDGER),
+             _call(tool="run_tests", args={}),
+             _call(tool="done", args={"summary": "stock drift + int division"})])
+
+# At the cap (16): no penalty, but past the efficiency bonus (>12) → 9.0
+assert score_agent_transcript_hard(_hard_verbose(16)) == 9.0, \
+    score_agent_transcript_hard(_hard_verbose(16))
+# One turn over (17): 9 - 0.5×(1)² = 8.5
+assert score_agent_transcript_hard(_hard_verbose(17)) == 8.5, \
+    score_agent_transcript_hard(_hard_verbose(17))
+# GPT-4.1 analog (22 turns): 9 - 0.5×(6)² = 0.0 (exponential wipeout of a solver)
+_v22 = _hard_verbose(22)
+assert score_agent_transcript_hard(_v22) == 0.0, score_agent_transcript_hard(_v22)
+# The same verbose run also drags planning to 0 (indirect axis hit, by design)
+assert _sas(_v22, "2")["planning"] == 0.0, _sas(_v22, "2")
+
 # Pristine repo → hidden tests fail
 assert not q4_hard_succeeded(new_vfs_hard())
 assert build_staged_hard(new_vfs_hard()) == {}

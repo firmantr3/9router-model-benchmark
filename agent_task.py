@@ -20,8 +20,10 @@ import tempfile
 
 from agent_tools import ToolContext, execute_tool, _result, _materialise
 
-AGENT_TURN_LIMIT = int(os.getenv("AGENT_TURN_LIMIT", "50"))  # soft threshold; hard cap=50 in main.py
-AGENT_EFFICIENT_TURNS = 10  # finishing within this earns efficiency bonus
+AGENT_TURN_LIMIT = int(os.getenv("AGENT_TURN_LIMIT", "50"))  # hard loop cap (run_agent_loop safety)
+AGENT_SOFT_CAP = int(os.getenv("AGENT_SOFT_CAP", "12"))       # v1: penalty threshold (>this → exponential)
+AGENT_SOFT_CAP_HARD = int(os.getenv("AGENT_SOFT_CAP_HARD", "16"))  # v2 (hard): penalty threshold
+AGENT_EFFICIENT_TURNS = 10  # v1: finishing within this earns efficiency bonus (+1)
 
 # The planted bugs: round_cents truncates instead of rounding (money.py) and
 # apply_discount subtracts the percentage as an absolute amount (pricing.py).
@@ -144,7 +146,7 @@ AGENT_PROMPT = (
     '{"tool": "done", "args": {"summary": "<root cause and fix, one sentence>"}}\n\n'
     "Rules: edit_file requires old_content to match the current file text exactly and uniquely "
     "(whitespace included). tests/ is read-only — the checker always runs the original tests. "
-    f"Aim for ≤{AGENT_TURN_LIMIT} tool calls (going over incurs exponential penalty). "
+    f"Aim for ≤{AGENT_SOFT_CAP} tool calls (going over incurs exponential penalty). "
     "Call done only after run_tests passes."
 )
 
@@ -214,7 +216,7 @@ def score_agent_transcript(assistant_msgs):
     read of that file (1), ≤2 failed edit attempts (1), a passing run_tests after the
     last edit (1), no malformed turns (1), done within budget having actually edited (1)."""
     total, _ = _score_transcript(assistant_msgs, new_vfs, handle_model_message,
-                                 run_hidden_tests, AGENT_TURN_LIMIT, AGENT_EFFICIENT_TURNS)
+                                 run_hidden_tests, AGENT_SOFT_CAP, AGENT_EFFICIENT_TURNS)
     return total
 
 
@@ -223,10 +225,10 @@ def score_agent_subaxes(assistant_msgs, variant_id="1"):
     derived from the same agent transcript event log."""
     if variant_id == "2":
         _, sub = _score_transcript(assistant_msgs, new_vfs_hard, handle_model_message_hard,
-                                   run_hidden_tests_hard, AGENT_TURN_LIMIT, AGENT_EFFICIENT_TURNS_HARD)
+                                   run_hidden_tests_hard, AGENT_SOFT_CAP_HARD, AGENT_EFFICIENT_TURNS_HARD)
     else:
         _, sub = _score_transcript(assistant_msgs, new_vfs, handle_model_message,
-                                   run_hidden_tests, AGENT_TURN_LIMIT, AGENT_EFFICIENT_TURNS)
+                                   run_hidden_tests, AGENT_SOFT_CAP, AGENT_EFFICIENT_TURNS)
     return sub
 
 
@@ -774,7 +776,7 @@ AGENT_PROMPT_HARD = (
     '{"tool": "done", "args": {"summary": "<root cause and fix, one sentence>"}}\n\n'
     "Rules: edit_file requires old_content to match the current file text exactly and uniquely "
     "(whitespace included). tests/ is read-only — the checker always runs the original tests. "
-    f"Aim for ≤{AGENT_TURN_LIMIT} tool calls (going over incurs exponential penalty). "
+    f"Aim for ≤{AGENT_SOFT_CAP_HARD} tool calls (going over incurs exponential penalty). "
     "Call done only after run_tests passes."
 )
 
@@ -833,14 +835,15 @@ def handle_model_message_hard(vfs, text, events):
 def score_agent_transcript_hard(assistant_msgs):
     """Deterministic Q4-hard score 0-10 (same rubric as Q4-easy, different repo)."""
     total, _ = _score_transcript(assistant_msgs, new_vfs_hard, handle_model_message_hard,
-                                 run_hidden_tests_hard, AGENT_TURN_LIMIT, AGENT_EFFICIENT_TURNS_HARD)
+                                 run_hidden_tests_hard, AGENT_SOFT_CAP_HARD, AGENT_EFFICIENT_TURNS_HARD)
     return total
 
 
-def _score_transcript(assistant_msgs, vfs_factory, msg_handler, test_runner, turn_limit, efficient_turns):
+def _score_transcript(assistant_msgs, vfs_factory, msg_handler, test_runner, soft_cap, efficient_turns):
     """Generic transcript scorer — parameterised by the task variant.
-    Allows execution beyond turn_limit but applies exponential penalty.
-    Hard cap at 50 turns to prevent infinite loops.
+    Runs every turn up to HARD_CAP (50) so a verbose model still completes; applies
+    an exponential penalty for turns beyond *soft_cap* (12 v1 / 16 v2). HARD_CAP is
+    loop safety only and does not affect scoring.
     Returns (total_0_10, sub_scores_dict)."""
     if not assistant_msgs:
         return 0.0, {}
@@ -879,12 +882,12 @@ def _score_transcript(assistant_msgs, vfs_factory, msg_handler, test_runner, tur
     if edits_ok and finished_turn is not None and finished_turn <= efficient_turns:
         points += 1
     
-    # Apply exponential penalty for turns beyond turn_limit threshold
+    # Apply exponential penalty for turns beyond the soft cap (12 v1 / 16 v2).
     actual_turns = len(events) if finished_turn is None else finished_turn
-    if actual_turns > turn_limit:
-        # penalty = 0.5 * (base_turns_over ^ 2)
+    if actual_turns > soft_cap:
+        # penalty = 0.5 * (turns_over ^ 2)
         # e.g., 1 over = 0.5, 2 over = 2.0, 3 over = 4.5, etc.
-        turns_over = actual_turns - turn_limit
+        turns_over = actual_turns - soft_cap
         penalty = 0.5 * (turns_over ** 2)
         points = max(0.0, points - penalty)
     
@@ -915,9 +918,9 @@ def _score_transcript(assistant_msgs, vfs_factory, msg_handler, test_runner, tur
     real_reads = [p for p in read_paths if p in all_files]
     if real_reads and len(real_reads) <= 5:  # focused, not reading everything
         p += 3
-    # Exponential penalty for exceeding turn_limit
-    if actual_turns > turn_limit:
-        turns_over = actual_turns - turn_limit
+    # Exponential penalty for exceeding the soft cap (mirrors agent-total penalty)
+    if actual_turns > soft_cap:
+        turns_over = actual_turns - soft_cap
         penalty = 0.5 * (turns_over ** 2)
         p = max(0.0, p - penalty)
     sub["planning"] = round(min(p, 10.0), 1)

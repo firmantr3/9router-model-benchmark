@@ -83,25 +83,29 @@ Q5 shares Q4's **staged diff** but starts a **fresh conversation** (no Q1–Q4 m
 
 ## 5. Turn Limits & Exponential Penalty
 
-Q4 and Q5 sessions have soft thresholds with exponential penalties for inefficiency, plus a hard cap to prevent infinite loops:
+Q4 and Q5 sessions use a **3-tier turn design**: an efficiency bonus for fast finishers, a soft cap beyond which an exponential penalty applies, and a hard loop cap to stop runaway models.
 
-- **Soft threshold (Q4/Q5 independent):**
-  - Variant 1 (easy): `AGENT_TURN_LIMIT = 50` (default from `agent_task.py` line 23)
-  - Variant 2 (hard): `AGENT_TURN_LIMIT = 50` (same as variant 1; hard variant has higher efficient threshold)
-  - Efficient threshold: Variant 1 = 10 turns, Variant 2 = 12 turns (bonus point if finished within)
-  
-- **Exponential penalty:** Applied during scoring if model exceeds `turn_limit`:
+- **Efficient threshold (bonus boundary):**
+  - Variant 1 (easy): `AGENT_EFFICIENT_TURNS = 10` (`agent_task.py:25`)
+  - Variant 2 (hard): `AGENT_EFFICIENT_TURNS_HARD = 12` (`agent_task.py:241`)
+  Finishing within this earns a +1 bonus on the main score (+3 on planning).
+
+- **Soft cap (penalty boundary):**
+  - Variant 1 (easy): `AGENT_SOFT_CAP = 12` (`agent_task.py:24`, env `AGENT_SOFT_CAP`)
+  - Variant 2 (hard): `AGENT_SOFT_CAP_HARD = 16` (`agent_task.py:25`, env `AGENT_SOFT_CAP_HARD`)
+  Going over incurs the exponential penalty below. This is deliberately lower than the hard cap so verbosity is penalized well before the loop stops.
+
+- **Exponential penalty:** Applied during scoring if `actual_turns > soft_cap` (variant-specific):
   ```
-  penalty = 0.5 × (turns_over)²
+  penalty = 0.5 × (turns_over)²        # turns_over = actual_turns − soft_cap
   ```
-  Example: 15 turns (3 over limit=12) → penalty = 0.5 × 9 = 4.5 points deducted from final score.
-  Penalty stacks on both total score and planning sub-score (see `_score_transcript` in `agent_task.py` lines 851–870).
+  Variant-2 examples (soft cap 16): 17 turns → 0.5×1 = 0.5 off; 20 turns → 0.5×16 = 8 off; 22 turns → 0.5×36 = 18 off (a solver earning 9 base → 0.0). The penalty stacks on **both** the agent-total and the planning sub-score (see `_score_transcript` in `agent_task.py`).
 
-- **Hard cap:** `main.py` line 558 enforces `HARD_CAP = 50`. Models cannot exceed 50 turns regardless of config, preventing infinite loops from rogue models. This is set once in `run_agent_loop` before the loop starts: `max_turns = min(turn_limit, HARD_CAP)`.
+- **Hard cap:** `AGENT_TURN_LIMIT = 50` (`agent_task.py:23`), enforced in `run_agent_loop` (`main.py:564`) as `max_turns = min(turn_limit, HARD_CAP)` where `HARD_CAP = 50`. Models cannot exceed 50 turns regardless of config — loop safety only, **does not affect scoring**.
 
-- **Prompt language:** Q4 and Q5 prompts say "Aim for ≤X tool calls (going over incurs exponential penalty)" to signal the soft threshold. Hard cap is internal safety, not mentioned in prompts.
+- **Prompt language:** Q4 prompts say `"Aim for ≤{AGENT_SOFT_CAP[_HARD]} tool calls (going over incurs exponential penalty)."` — the soft cap, not the hard cap. The hard cap is internal safety, not mentioned in prompts.
 
-- **Efficiency bonus:** Finishing within `AGENT_EFFICIENT_TURNS` (variant-specific) earns a +1 point bonus on the main score. Exceeding `turn_limit` (and triggering exponential penalty) disqualifies the model from this bonus.
+- **Efficiency bonus:** Finishing within `AGENT_EFFICIENT_TURNS` (variant-specific) earns +1 on the main score. Exceeding the soft cap (penalty) also disqualifies the bonus, since any verbose run is by definition past the efficient threshold.
 
 ---
 
@@ -193,6 +197,7 @@ Full containment via Docker/Podman (no default network, read-only root, dropped 
 2026-07-09 — Q6-Q10 → Q1-Q5 repo-wide rename (prompts already Q1-Q5; code/docs were stale). Q3 converted from single-shot to interactive read→edit loop: code hidden in `Q3_REPO`, scored by `score_tool_sequence_transcript` (replay). §1/§3 updated for Q3 interactive. Q4-hard timezone trap removed (see §10). `bash` result now carries a `hint` field nudging toward dedicated tools (§2). CLAUDE.md `main.py`/`tool_scoring.py` rows corrected.
 2026-07-09 — Enhanced VFS tools: `read_file` now returns `imports` + `definitions` (file structure overview); `grep` now includes `context_before`/`context_after` per match (snippet context). Both help models understand code without line-by-line parsing. Tables in §2 updated.
 2026-07-09 — Turn limits refactored: unified `AGENT_TURN_LIMIT = 50` for both variants (was 12/16). Added §5 with soft threshold + exponential penalty logic: `0.5 × (turns_over)²`. Hard cap at 50 in `main.py` prevents infinite loops. Efficiency bonus conditional on finishing within variant-specific efficient threshold (10/12 turns). Prompts updated to "Aim for ≤X (exponential penalty if over)".
+2026-07-09 — **Soft cap restored** (bugfix): the `4153e23` refactor set `AGENT_TURN_LIMIT=50` equal to `HARD_CAP`, collapsing the soft penalty tier into the hard loop cap — the exponential penalty was unreachable for any run < 50 turns (e.g. a 22-turn GPT-4.1 solver scored 9.0 instead of 0.0). Restored a separate, lower penalty boundary: `AGENT_SOFT_CAP=12` (v1) / `AGENT_SOFT_CAP_HARD=16` (v2), both env-overridable. `AGENT_TURN_LIMIT=50` is now purely the hard loop cap. `_score_transcript` param renamed `turn_limit`→`soft_cap`. Prompts now cite the soft cap. §5 rewritten as the 3-tier design. Regression tests in `test_scoring.py` cover the 16/17/22-turn boundaries.
 2026-07-08 — Added Q4→Q5 continuity (build_staged/q9_succeeded/skip logic), bash git routing (_route_git_via_bash), tool execution logging (_log_tool_call), security/RCE surface documentation, and gotchas section.
 2026-07-08 — Q5 now starts a fresh session (drops Q1–Q4 message history); only the staged diff carries over. Tests proactive staged-diff inspection. Section §4 retitled.
 2026-07-08 — Added blind-commit penalty: Q5 message-format score halved when no `inspect_staged`/`inspect_diff` event precedes the commit. git/skill tools now fire events (`inspect_staged`, `inspect_diff`, `list_skills`, `read_skill`). §5 updated.
