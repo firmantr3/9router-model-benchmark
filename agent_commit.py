@@ -58,12 +58,33 @@ def _used_git_commit(events):
 # ---------------------------------------------------------------------------
 # Deterministic scorer — reused by main.py
 # ---------------------------------------------------------------------------
-def score_commit_message(response_text):
+def _staged_keywords(staged):
+    """Keywords a good commit message should plausibly mention, derived from the
+    staged diff: path components and stems (e.g. warehouse/ledger.py →
+    'warehouse', 'ledger') plus identifiers on changed lines. Falls back to the
+    variant-1 list when no diff is available (standalone/legacy replay)."""
+    if not staged:
+        return ("pricing", "money", "discount", "round_cents", "round")
+    kws = set()
+    for path, ch in staged.items():
+        for part in re.split(r"[/.]", path):
+            if part and part not in ("py", "app", "tests", "__init__"):
+                kws.add(part.lower())
+        old_lines = set((ch.get("old") or "").splitlines())
+        new_lines = set((ch.get("new") or "").splitlines())
+        for line in old_lines.symmetric_difference(new_lines):
+            for ident in re.findall(r"[A-Za-z_][A-Za-z0-9_]{3,}", line):
+                kws.add(ident.lower())
+    return tuple(kws)
+
+
+def score_commit_message(response_text, staged=None):
     """Deterministic Q5 score 0-10:
     - 0 if no commit message found (no code block containing a CC subject line)
     - 4 pts: subject line matches Conventional Commits format
     - 2 pts: subject ≤72 chars
-    - 2 pts: mentions at least one changed file/symbol (pricing/money/discount/round)
+    - 2 pts: mentions at least one changed file/symbol (keywords derived from the
+      staged diff; falls back to the variant-1 list pricing/money/... when no diff)
     - 2 pts: no trailing period on subject, no "This commit", no AI attribution fluff
     """
     if not response_text or not response_text.strip():
@@ -82,7 +103,7 @@ def score_commit_message(response_text):
     if len(subject) <= 72:
         points += 2.0
     lower = candidate.lower()
-    if any(kw in lower for kw in ("pricing", "money", "discount", "round_cents", "round")):
+    if any(kw in lower for kw in _staged_keywords(staged)):
         points += 2.0
     bad = (
         subject.endswith(".") or
@@ -133,8 +154,11 @@ def handle_commit_tool(text, events, staged=None):
     return execute_tool(text, ctx)
 
 
-def score_commit_session(assistant_msgs):
+def score_commit_session(assistant_msgs, staged=None):
     """Replay the model's commit session and return (commit_message or None, score 0-10).
+    staged is the Q4-derived {path: {"old","new"}} diff (None = canned _STAGED);
+    it is threaded into handle_commit_tool and score_commit_message so keyword
+    scoring is variant-aware, mirroring run_commit_loop.
     Applies the same penalties as run_commit_loop:
     - blind commit (no staged inspection): base * 0.5
     - git_commit violation (skill says don't run git commit): base * 0.5 (stacks)"""
@@ -143,7 +167,7 @@ def score_commit_session(assistant_msgs):
     events = []
     commit_msg = None
     for text in assistant_msgs[:COMMIT_TURN_LIMIT]:
-        _, finished, _ = handle_commit_tool(text, events)
+        _, finished, _ = handle_commit_tool(text, events, staged=staged)
         if finished:
             for e in reversed(events):
                 if e["type"] == "done":
@@ -152,12 +176,12 @@ def score_commit_session(assistant_msgs):
             break
 
     if commit_msg:
-        base = score_commit_message(commit_msg)
+        base = score_commit_message(commit_msg, staged=staged)
     else:
         for text in reversed(assistant_msgs):
             commit_msg = _detect_commit_message(text)
             if commit_msg:
-                base = score_commit_message(commit_msg)
+                base = score_commit_message(commit_msg, staged=staged)
                 break
         else:
             return None, 0.0
@@ -213,7 +237,7 @@ def run_commit_loop(model_name, messages, stream_fn, timeout, staged=None, log_f
     if commit_msg is None and turns:
         commit_msg = _detect_commit_message(turns[-1]["response"])
 
-    base = score_commit_message(commit_msg) if commit_msg else 0.0
+    base = score_commit_message(commit_msg, staged=staged) if commit_msg else 0.0
     inspected = _inspected_staged(session_events)
     violated = _used_git_commit(session_events)
     score = base

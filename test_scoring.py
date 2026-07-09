@@ -291,6 +291,27 @@ _BOTH = [
 _, bothscore = score_commit_session(_BOTH)
 assert bothscore == 2.5, bothscore  # no inspection + violation = 10 * 0.25
 
+# --- Q5 keywords derive from the staged diff (variant-2 fairness) ---
+from agent_commit import _staged_keywords  # noqa: E402
+
+_HARD_STAGED = {
+    "warehouse/main.py": {"old": "    return create_reservation(item_id, qty, unit_price)\n",
+                          "new": "    return create_reservation(item_id, allocated, unit_price)\n"},
+    "warehouse/ledger.py": {"old": "    ratio = fulfilled_qty // requested_qty\n",
+                            "new": "    ratio = fulfilled_qty / requested_qty\n"},
+}
+_kws = _staged_keywords(_HARD_STAGED)
+assert "warehouse" in _kws and "ledger" in _kws, _kws
+
+# A perfect variant-2 message now scores 10 when scored against its own diff.
+from agent_commit import score_commit_message as _scm
+_MSG_HARD = "fix(warehouse): reserve allocated qty and use float division in ledger"
+assert _scm(_MSG_HARD, staged=_HARD_STAGED) == 10.0, _scm(_MSG_HARD, staged=_HARD_STAGED)
+# Without the diff it falls back to the variant-1 list (capped at 8).
+assert _scm(_MSG_HARD) == 8.0, _scm(_MSG_HARD)
+# Variant-1 behavior is unchanged by the fallback.
+assert _scm(_MSG) == 10.0
+
 # --- Q4-hard: Warehouse Reservation System — 2 cross-module bugs
 # (stock drift from wrong qty + int division in ledger), 16 files,
 # 8 decoys, 1 trap file.  Both bugs must be fixed to pass hidden tests.
