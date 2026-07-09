@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Re-run the LLM judge on an existing benchmark report:
+"""Deterministic re-score of an existing benchmark report:
 
     python judge.py reports/benchmark_YYYYMMDD_HHMMSS.json
 
-Reuses the saved responses and deterministic Q1-Q5 scores from the report
-(the Q4 agent transcript is replayed against a pristine sandbox repo), so only the
-judge model is called. Overwrites ai_ranked_results in the report file and updates
-all-time history.
+Replays each result's stored transcript with the CURRENT deterministic scorers
+(Q1-Q5, including agent-transcript replay), updates the report's ranked_results
+and the all-time history run with the same run_id (idempotent — re-scoring the
+same report overwrites the prior run, no duplicates). This is how scorer fixes
+retroactively heal old reports.
 """
 import sys
 import json
@@ -14,35 +15,45 @@ import main as m
 
 
 def run(path):
-    with open(path) as f:
-        report = json.load(f)
+    try:
+        with open(path) as f:
+            report = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        print(f"Not a valid report file: {path}")
+        return
 
     success = [r for r in report.get("results", []) if r.get("success")]
     if not success:
-        print("No successful results in report; nothing to judge.")
+        print("No successful results in report; nothing to re-score.")
         return
 
-    prompt = "\n\n".join(report.get("prompts") or m.TEST_PROMPTS)
-    if report.get("prompts") == m.DEFAULT_PROMPTS:
-        # re-apply deterministic scores so scorer fixes retroactively heal old reports
-        m.apply_det_scores(success)
-    print(f"Judging {len(success)} responses with {m.API_MODEL}...", end=" ", flush=True)
-    ranked = m.judge_results(prompt, success)
-    print("done" if ranked else "skipped")
+    if report.get("prompts") != m.DEFAULT_PROMPTS:
+        print("Report used custom prompts; deterministic Q1-Q5 rescore does not apply.")
+        return
 
-    report["ai_ranked_results"] = ranked
-    with open(path, 'w') as f:
+    scoreable = [r for r in success if r.get("responses")]
+    dropped = len(success) - len(scoreable)
+    if dropped:
+        print(f"[warn] {dropped} result(s) have no stored transcripts; skipping them.")
+    success = scoreable
+    if not success:
+        print("No re-scoreable results (no stored transcripts).")
+        return
+
+    print(f"Re-scoring {len(success)} results deterministically...", flush=True)
+    m.apply_det_scores(success)
+    ranked = m.rank_results(success)
+
+    report["ranked_results"] = ranked
+    with open(path, "w") as f:
         json.dump(report, f, indent=2)
 
     history = m.load_history()
-    m.record_judge_ranking(history, ranked, run_id=report.get("timestamp"))
-    updated_models = {r["model"] for r in ranked}
-    m.save_history(history, updated_models)
+    m.record_ranking(history, ranked, run_id=report.get("timestamp"))
+    m.save_history(history, {r["model"] for r in ranked})
 
-    m.print_ai_table(ranked)
-    if any(r.get("verdict") is None for r in ranked):
-        print(f"\n[!] Some batches still failed — re-run: python judge.py {path}")
-    print(f"\nReport updated: {path}")
+    m.print_table(ranked)
+    print(f"\nReport re-scored and updated: {path}")
 
 
 if __name__ == "__main__":
