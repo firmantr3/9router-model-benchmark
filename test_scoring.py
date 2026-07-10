@@ -15,7 +15,7 @@ def _call(**kw):
 
 # --- Q1: tool use — read file + bug localization ---
 TOOL_READ_PERFECT = (
-    '{"tool": "read_file", "args": {"path": "utils/cache.py", "start_line": 11, "end_line": 18}}\n'
+    '{"tool": "read_file", "args": {"path": "utils/cache.py", "start_line": 23, "end_line": 31}}\n'
     'The bug is in the get method: the condition is inverted \u2014 when elapsed > ttl the entry is '
     'expired but the code returns it instead of deleting it.'
 )
@@ -33,17 +33,17 @@ TOOL_EDIT_PERFECT = json.dumps([
     {"tool": "edit_file", "args": {
         "path": "utils/validators.py",
         "old_content": "# Shared validation utilities",
-        "new_content": "def validate_email(email):\n    if not email:\n        raise ValueError('Invalid')"
+        "new_content": "def validate_email(email):\n    if '@' not in email or '.' not in email:\n        raise ValueError('Invalid email')"
     }},
     {"tool": "edit_file", "args": {
         "path": "handlers/users.py",
         "old_content": "old validation code",
-        "new_content": "from utils.validators import validate_email"
+        "new_content": "from utils.validators import validate_email\nvalidate_email(email)"
     }},
     {"tool": "edit_file", "args": {
         "path": "handlers/invites.py",
         "old_content": "old validation code",
-        "new_content": "from utils.validators import validate_email"
+        "new_content": "from utils.validators import validate_email\nvalidate_email(email)"
     }},
 ])
 assert score_tool_edit(TOOL_EDIT_PERFECT) == 10.0
@@ -121,16 +121,21 @@ _FIX_MONEY = {"path": "app/money.py",
 _FIX_PRICING = {"path": "app/pricing.py",
                 "old_content": "return subtotal - discount_pct",
                 "new_content": "return subtotal * (1 - discount_pct / 100.0)"}
+_FIX_SHIPPING = {"path": "app/shipping.py",
+                 "old_content": "    if item[\"qty\"] > 10:",
+                 "new_content": "    if item[\"qty\"] >= 10:"}
 
 AGENT_PERFECT = [
     _call(tool="list_files", args={}),
     _call(tool="read_file", args={"path": "app/main.py"}),
     _call(tool="read_file", args={"path": "app/pricing.py"}),
     _call(tool="read_file", args={"path": "app/money.py"}),
+    _call(tool="read_file", args={"path": "app/shipping.py"}),
     _call(tool="edit_file", args=_FIX_MONEY),
     _call(tool="edit_file", args=_FIX_PRICING),
+    _call(tool="edit_file", args=_FIX_SHIPPING),
     _call(tool="run_tests", args={}),
-    _call(tool="done", args={"summary": "truncated cents + discount subtracted as absolute"}),
+    _call(tool="done", args={"summary": "truncated cents + discount subtracted as absolute + surcharge off-by-one"}),
 ]
 assert score_agent_transcript(AGENT_PERFECT) == 10.0
 
@@ -138,6 +143,7 @@ assert score_agent_transcript(AGENT_PERFECT) == 10.0
 AGENT_BLIND = [
     _call(tool="edit_file", args=_FIX_MONEY),
     _call(tool="edit_file", args=_FIX_PRICING),
+    _call(tool="edit_file", args=_FIX_SHIPPING),
     _call(tool="run_tests", args={}),
     _call(tool="done", args={"summary": "fixed"}),
 ]
@@ -152,9 +158,9 @@ AGENT_DECOY = [
                                   "new_content": "return round(amount * 100) / 100.0"}),
     _call(tool="done", args={"summary": "fixed rounding"}),
 ]
-assert score_agent_transcript(AGENT_DECOY) == 4.0
+assert score_agent_transcript(AGENT_DECOY) == 4.6
 
-assert score_agent_transcript(["The bug is probably in the rounding helper."]) == 0.0
+assert score_agent_transcript(["The bug is probably in the rounding helper."]) == 0.6
 assert score_agent_transcript([]) == 0.0
 
 # Pastes read_file's line-number prefixes into old_content (no match), then recovers —
@@ -170,7 +176,7 @@ AGENT_RECOVERY = [
     _call(tool="run_tests", args={}),
     _call(tool="done", args={"summary": "truncation + absolute discount"}),
 ]
-assert score_agent_transcript(AGENT_RECOVERY) == 10.0
+assert score_agent_transcript(AGENT_RECOVERY) == 8.4
 
 # --- Q4→Q5 continuity: staged diff comes from Q4's real edits, Q5 skipped on Q4 fail ---
 # Pristine repo = unsolved → Q4 not succeeded, nothing staged.
@@ -184,15 +190,17 @@ _SOLVED["app/money.py"] = _SOLVED["app/money.py"].replace(
     "return int(amount * 100) / 100.0", "return round(amount, 2)")
 _SOLVED["app/pricing.py"] = _SOLVED["app/pricing.py"].replace(
     "return subtotal - discount_pct", "return subtotal * (1 - discount_pct / 100)")
+_SOLVED["app/shipping.py"] = _SOLVED["app/shipping.py"].replace(
+    'if item["qty"] > 10:', 'if item["qty"] >= 10:')
 assert q4_succeeded(_SOLVED)
 staged = build_staged(_SOLVED)
-assert set(staged) == {"app/money.py", "app/pricing.py"}
+assert set(staged) == {"app/money.py", "app/pricing.py", "app/shipping.py"}
 assert "return round(amount, 2)" in staged["app/money.py"]["new"]
 assert "return round(amount, 2)" not in staged["app/money.py"]["old"]
 
 # Q5 context built from Q4's staged diff reflects those edits, not the canned _STAGED.
 ctx = _new_commit_ctx(staged=staged)
-assert set(ctx.staged) == {"app/money.py", "app/pricing.py"}
+assert set(ctx.staged) == {"app/money.py", "app/pricing.py", "app/shipping.py"}
 assert "return round(amount, 2)" in ctx.files["app/money.py"]
 
 # A repo edited but still failing (only the decoy legacy file touched) → Q4 not solved
@@ -423,17 +431,18 @@ def _hard_verbose(done_turn):
              _call(tool="run_tests", args={}),
              _call(tool="done", args={"summary": "stock drift + int division"})])
 
-# At the cap (16): no penalty, but past the efficiency bonus (>12) → 9.0
+# At the cap (16): no decay, but past efficiency bonus (>12) → 9.0
 assert score_agent_transcript_hard(_hard_verbose(16)) == 9.0, \
     score_agent_transcript_hard(_hard_verbose(16))
-# One turn over (17): 9 - 0.75×1 = 8.25, but scorer rounds to 1dp (banker's) → 8.2
-assert score_agent_transcript_hard(_hard_verbose(17)) == 8.2, \
+# One turn over (17): 9 * 0.85^1 = 7.65 → rounds to 7.6
+assert score_agent_transcript_hard(_hard_verbose(17)) == 7.6, \
     score_agent_transcript_hard(_hard_verbose(17))
-# GPT-4.1 analog (22 turns): 9 - 0.75×6 = 4.5 (verbose solver keeps partial credit under linear)
+# 22-turn model: 9 * 0.85^6 ≈ 3.394 → 3.4 (exponential is more punishing than old linear 4.5)
 _v22 = _hard_verbose(22)
-assert score_agent_transcript_hard(_v22) == 4.5, score_agent_transcript_hard(_v22)
-# The same verbose run drags planning to 0 (planning base 4, penalty 4.5 → floored)
-assert _sas(_v22, "2")["planning"] == 0.0, _sas(_v22, "2")
+assert score_agent_transcript_hard(_v22) == 3.4, score_agent_transcript_hard(_v22)
+# Planning at 22 turns: base 4 (read-before-edit +4, no efficiency bonus, reads > 5 so no focus +3)
+# 4 * 0.85^6 ≈ 1.508 → 1.5
+assert _sas(_v22, "2")["planning"] == 1.5, _sas(_v22, "2")
 
 # Pristine repo → hidden tests fail
 assert not q4_hard_succeeded(new_vfs_hard())

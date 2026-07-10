@@ -83,29 +83,31 @@ Q5 shares Q4's **staged diff** but starts a **fresh conversation** (no Q1–Q4 m
 
 ## 5. Turn Limits & Exponential Penalty
 
-Q4 and Q5 sessions use a **3-tier turn design**: an efficiency bonus for fast finishers, a soft cap beyond which an exponential penalty applies, and a hard loop cap to stop runaway models.
+Q4 and Q5 sessions use a **3-tier turn design**: an efficiency bonus for fast finishers, a soft cap (full-score boundary), and a hard loop cap to stop runaway models.
 
 - **Efficient threshold (bonus boundary):**
-  - Variant 1 (easy): `AGENT_EFFICIENT_TURNS = 10` (`agent_task.py:25`)
-  - Variant 2 (hard): `AGENT_EFFICIENT_TURNS_HARD = 12` (`agent_task.py:241`)
+  - Variant 1 (easy): `AGENT_EFFICIENT_TURNS = 10` (`agent_task.py:27`)
+  - Variant 2 (hard): `AGENT_EFFICIENT_TURNS_HARD = 12` (`agent_task.py:243`)
   Finishing within this earns a +1 bonus on the main score (+3 on planning).
 
-- **Soft cap (penalty boundary):**
+- **Soft cap (full-score boundary):**
   - Variant 1 (easy): `AGENT_SOFT_CAP = 12` (`agent_task.py:24`, env `AGENT_SOFT_CAP`)
   - Variant 2 (hard): `AGENT_SOFT_CAP_HARD = 16` (`agent_task.py:25`, env `AGENT_SOFT_CAP_HARD`)
-  Going over incurs the exponential penalty below. This is deliberately lower than the hard cap so verbosity is penalized well before the loop stops.
+  Finishing **within** the soft cap preserves full score. Going over triggers exponential decay. This is deliberately lower than the hard cap so verbosity is penalized well before the loop stops. The 16-turn soft cap on the hard variant is the "do it in ≤16 or pay" boundary.
 
-- **Linear turn penalty:** Applied during scoring if `actual_turns > soft_cap` (variant-specific):
+- **Exponential decay penalty:** Applied during scoring if `actual_turns > soft_cap` (variant-specific):
   ```
-  penalty = AGENT_TURN_PENALTY × turns_over     # turns_over = actual_turns − soft_cap; default 0.75/turn
+  score_after = points × AGENT_TURN_DECAY^turns_over
+  # turns_over = actual_turns − soft_cap
+  # AGENT_TURN_DECAY = 0.85 (default, env-overridable)
   ```
-  Variant-2 examples (soft cap 16): 17 turns → 0.75 off; 20 turns → 3.0 off; 22 turns → 4.5 off (a solver earning 9 base → 4.5). Linear (not quadratic) so a verbose-but-correct model keeps partial credit. The penalty stacks on **both** the agent-total and the planning sub-score (see `_score_transcript` in `agent_task.py`). Final scores round to 1dp (banker's rounding: 8.25 → 8.2).
+  Variant-2 examples (soft cap 16, base 9 pts): 17 turns → 9×0.85=7.65→**7.6**; 22 turns → 9×0.85^6≈3.39→**3.4**; 30 turns → 9×0.85^14≈0.93→**0.9**. Each extra turn multiplies the remaining score by 0.85 — exponential compression. The penalty applies to **both** the agent-total and the planning sub-score (see `_score_transcript` in `agent_task.py`). Final scores round to 1dp (banker's rounding).
 
-- **Hard cap:** `AGENT_TURN_LIMIT = 50` (`agent_task.py:23`), enforced in `run_agent_loop` (`main.py:564`) as `max_turns = min(turn_limit, HARD_CAP)` where `HARD_CAP = 50`. Models cannot exceed 50 turns regardless of config — loop safety only, **does not affect scoring**.
+- **Hard cap:** `AGENT_TURN_LIMIT = 50` (`agent_task.py:23`), enforced in `run_agent_loop` (`main.py:564`) as `max_turns = min(turn_limit, HARD_CAP)` where `HARD_CAP = 50`. Stops runaway models from looping indefinitely. Loop safety only — **does not affect scoring**. Not mentioned in prompts.
 
-- **Prompt language:** Q4 prompts say `"Aim for ≤{AGENT_SOFT_CAP[_HARD]} tool calls (going over incurs exponential penalty)."` — the soft cap, not the hard cap. The hard cap is internal safety, not mentioned in prompts.
+- **Prompt language:** Q4 prompts say `"Soft cap: ≤{AGENT_SOFT_CAP[_HARD]} tool calls for full score — going over incurs an exponential penalty that compounds with each extra turn."` plus a tip suggesting info-gathering before editing.
 
-- **Efficiency bonus:** Finishing within `AGENT_EFFICIENT_TURNS` (variant-specific) earns +1 on the main score. Exceeding the soft cap (penalty) also disqualifies the bonus, since any verbose run is by definition past the efficient threshold.
+- **Efficiency bonus:** Finishing within `AGENT_EFFICIENT_TURNS` (variant-specific) earns +1 on the main score. Any run beyond the efficient threshold loses this bonus, since efficient and verbose are mutually exclusive.
 
 ---
 
@@ -194,6 +196,7 @@ Full containment via Docker/Podman (no default network, read-only root, dropped 
 ---
 
 ## Last updated
+2026-07-10 — **Penalty changed to exponential decay** (tuning): `AGENT_TURN_PENALTY × turns_over` → `points × AGENT_TURN_DECAY^turns_over` (default decay=0.85). Each extra turn beyond the soft cap multiplies the remaining score by 0.85, compounding. 22-turn v2 solver: 9 → 3.4 (was 4.5 linear). `AGENT_TURN_DECAY` env-overridable. `AGENT_TURN_PENALTY` kept as backwards-compat alias. Q4 prompts reworded: "Soft cap: ≤N tool calls for full score — exponential penalty compounds with each extra turn." Added planning tip to both prompts. Hard variant (v2) prompt now includes red herring in bug report (points at cleanup/threshold while real bugs are in main.py + ledger.py) and explicit decoy warning. §5 updated. `test_scoring.py` assertions updated (17-turn: 8.2→7.6; 22-turn: 4.5→3.4; planning: 0.0→1.5).
 2026-07-09 — Q6-Q10 → Q1-Q5 repo-wide rename (prompts already Q1-Q5; code/docs were stale). Q3 converted from single-shot to interactive read→edit loop: code hidden in `Q3_REPO`, scored by `score_tool_sequence_transcript` (replay). §1/§3 updated for Q3 interactive. Q4-hard timezone trap removed (see §10). `bash` result now carries a `hint` field nudging toward dedicated tools (§2). CLAUDE.md `main.py`/`tool_scoring.py` rows corrected.
 2026-07-09 — Enhanced VFS tools: `read_file` now returns `imports` + `definitions` (file structure overview); `grep` now includes `context_before`/`context_after` per match (snippet context). Both help models understand code without line-by-line parsing. Tables in §2 updated.
 2026-07-09 — Turn limits refactored: unified `AGENT_TURN_LIMIT = 50` for both variants (was 12/16). Added §5 with soft threshold + exponential penalty logic: `0.5 × (turns_over)²`. Hard cap at 50 in `main.py` prevents infinite loops. Efficiency bonus conditional on finishing within variant-specific efficient threshold (10/12 turns). Prompts updated to "Aim for ≤X (exponential penalty if over)".

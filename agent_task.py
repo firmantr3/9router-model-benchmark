@@ -13,6 +13,7 @@ expected values still fails).
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -21,10 +22,15 @@ import tempfile
 from agent_tools import ToolContext, execute_tool, _result, _materialise
 
 AGENT_TURN_LIMIT = int(os.getenv("AGENT_TURN_LIMIT", "50"))  # hard loop cap (run_agent_loop safety)
-AGENT_SOFT_CAP = int(os.getenv("AGENT_SOFT_CAP", "12"))       # v1: penalty threshold (>this → linear penalty)
-AGENT_SOFT_CAP_HARD = int(os.getenv("AGENT_SOFT_CAP_HARD", "16"))  # v2 (hard): penalty threshold
-AGENT_TURN_PENALTY = float(os.getenv("AGENT_TURN_PENALTY", "0.75"))  # per turn over the soft cap
+AGENT_SOFT_CAP = int(os.getenv("AGENT_SOFT_CAP", "12"))       # v1: soft cap — finish within this for full score
+AGENT_SOFT_CAP_HARD = int(os.getenv("AGENT_SOFT_CAP_HARD", "16"))  # v2 (hard): soft cap
+AGENT_TURN_DECAY = float(os.getenv("AGENT_TURN_DECAY", "0.85"))  # exponential decay per turn over soft cap
+AGENT_TURN_PENALTY = AGENT_TURN_DECAY  # backwards-compat alias (decay base, not linear per-turn)
 AGENT_EFFICIENT_TURNS = 10  # v1: finishing within this earns efficiency bonus (+1)
+
+# Decoy files by variant — edits/reads to these hallucinate scoring
+DECOY_FILES_V1 = frozenset({"app/legacy_money.py", "app/legacy_pricing.py", "app/calculations.py"})
+DECOY_FILES_HARD = frozenset({"warehouse/legacy_reserve.py"})
 
 # The planted bugs: round_cents truncates instead of rounding (money.py) and
 # apply_discount subtracts the percentage as an absolute amount (pricing.py).
@@ -33,6 +39,7 @@ _FILES = {
     "app/__init__.py": "",
     "app/main.py": '''\
 from app.pricing import cart_subtotal, apply_discount
+from app.shipping import bulk_surcharge
 from app.tax import total_with_tax
 
 
@@ -40,7 +47,7 @@ def checkout(items, discount_pct=0):
     """Return the final amount to charge for a cart of {"price", "qty"} items."""
     subtotal = cart_subtotal(items)
     discounted = apply_discount(subtotal, discount_pct)
-    return total_with_tax(discounted)
+    return total_with_tax(discounted + bulk_surcharge(items))
 ''',
     "app/pricing.py": '''\
 def cart_subtotal(items):
@@ -76,6 +83,29 @@ def round_cents(amount):
 def round_cents(amount):
     return int(amount * 100) / 100.0
 ''',
+    "app/shipping.py": '''\
+def bulk_surcharge(items):
+    """Return $2.50 surcharge if any item has qty >= 10, else $0."""
+    for item in items:
+        if item["qty"] > 10:  # BUG: should be >= 10, surcharge misses exactly-qty-10
+            return 2.50
+    return 0.0
+''',
+    "app/legacy_pricing.py": '''\
+# Legacy — kept for reference only. NOT imported by the live code.
+def legacy_discount(subtotal, pct):
+    return subtotal * pct / 100
+''',
+    "app/calculations.py": '''\
+# Shared numeric helpers (currently unused, here for future refactoring).
+
+def clamp(value, lo, hi):
+    return max(lo, min(hi, value))
+
+def percent_of(value, pct):
+    """Return *pct* percent of *value*."""
+    return value * pct / 100.0
+''',
 }
 
 _TEST_TEMPLATE = '''\
@@ -103,10 +133,12 @@ for items, discount_pct, expected in CASES:
             "checkout(%r, discount_pct=%r) returned %.2f, expected %.2f" % (items, discount_pct, got, expected))
 
 if failures:
+    print("__CASES__ %d/%d" % (len(CASES) - len(failures), len(CASES)))
     print("FAILED (%d/%d cases)" % (len(failures), len(CASES)))
     for f in failures:
         print("  " + f)
     sys.exit(1)
+print("__CASES__ %d/%d" % (len(CASES) - len(failures), len(CASES)))
 print("ALL TESTS PASSED")
 '''
 
@@ -122,6 +154,7 @@ _VISIBLE_CASES = '''\
 _HOLDOUT_CASES = '''\
     ([{"price": 7.77, "qty": 3}], 20, 20.14),
     ([{"price": 41.05, "qty": 2}], 0, 88.67),
+    ([{"price": 3.00, "qty": 10}], 0, 35.10),
 '''
 
 _FILES["tests/test_checkout.py"] = _TEST_TEMPLATE.format(cases=_VISIBLE_CASES)
@@ -135,20 +168,13 @@ AGENT_PROMPT = (
     'A user reports: "Finance reconciliation keeps flagging our checkout totals. Non-discounted '
     "orders are sometimes exactly one cent lower than they should be; discounted orders can be "
     'off by a lot more." Find the root cause(s), fix them, verify, and finish.\n\n'
-    "Respond with EXACTLY ONE JSON object per message — no prose, no markdown fences:\n"
-    '{"tool": "list_files", "args": {}}\n'
-    '{"tool": "read_file", "args": {"path": "<path>"}}\n'
-    '{"tool": "grep", "args": {"pattern": "<regex>"}}\n'
-    '{"tool": "bash", "args": {"command": "<shell cmd>"}}\n'
-    '{"tool": "edit_file", "args": {"path": "<path>", "old_content": "<exact existing text>", '
-    '"new_content": "<replacement>"}}\n'
-    '{"tool": "run_tests", "args": {}}\n'
-    '{"tool": "fetch", "args": {"url": "..."}}\n'
-    '{"tool": "done", "args": {"summary": "<root cause and fix, one sentence>"}}\n\n'
+    "Tip: models that gather information and plan before editing tend to fix bugs in fewer turns "
+    "and score higher — but how you approach this is your choice.\n\n"
+    'Respond with EXACTLY ONE JSON object per message — no prose, no markdown fences: {"tool": "<name>", "args": {...}}\n\n'
     "Rules: edit_file requires old_content to match the current file text exactly and uniquely "
     "(whitespace included). tests/ is read-only — the checker always runs the original tests. "
-    f"Aim for ≤{AGENT_SOFT_CAP} tool calls (going over incurs exponential penalty). "
-    "Call done only after run_tests passes."
+    f"Soft cap: ≤{AGENT_SOFT_CAP} tool calls for full score — going over incurs an exponential "
+    "penalty that compounds with each extra turn. Call done only after run_tests passes."
 )
 
 
@@ -175,28 +201,31 @@ def q4_succeeded(final_vfs):
     edit exists (otherwise there is nothing to commit and Q5 is skipped)."""
     if not final_vfs:
         return False
-    passed, _ = run_hidden_tests(final_vfs)
+    passed, _, _, _ = run_hidden_tests(final_vfs)
     return bool(passed and build_staged(final_vfs))
 
 
 def run_hidden_tests(vfs):
     """Materialize app/ into a temp dir and run the canonical tests (visible + holdout
-    cases; edits under tests/ are ignored). Returns (passed, output)."""
+    cases; edits under tests/ are ignored). Returns (passed, pass_count, total, output)."""
     tmp = _materialise({p: c for p, c in vfs.items() if not p.startswith("tests/")})
     try:
         proc = subprocess.run([sys.executable, "-c", _HIDDEN_TESTS], cwd=tmp,
                               capture_output=True, text=True, timeout=10)
         out = (proc.stdout + proc.stderr).strip()
-        return "ALL TESTS PASSED" in proc.stdout, out[-1200:]
+        m = re.search(r"__CASES__\s+(\d+)/(\d+)", proc.stdout)
+        pass_count, total = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+        passed = pass_count == total
+        return passed, pass_count, total, out[-1200:]
     except subprocess.TimeoutExpired:
-        return False, "tests timed out"
+        return False, 0, 0, "tests timed out"
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
 def _run_tests_q4(ctx, args, note_fn):
     """Q4-specific tool: run the hidden test suite against the current VFS."""
-    passed, output = run_hidden_tests(ctx.files)
+    passed, _, _, output = run_hidden_tests(ctx.files)
     ctx.add_event("tests", passed=passed)
     return _result(note_fn({"ok": True, "passed": passed, "output": output}),
                    label=f"run_tests → {'PASS' if passed else 'FAIL'}")
@@ -217,7 +246,8 @@ def score_agent_transcript(assistant_msgs):
     read of that file (1), ≤2 failed edit attempts (1), a passing run_tests after the
     last edit (1), no malformed turns (1), done within budget having actually edited (1)."""
     total, _ = _score_transcript(assistant_msgs, new_vfs, handle_model_message,
-                                 run_hidden_tests, AGENT_SOFT_CAP, AGENT_EFFICIENT_TURNS)
+                                 run_hidden_tests, AGENT_SOFT_CAP, AGENT_EFFICIENT_TURNS,
+                                 decoy_files=DECOY_FILES_V1)
     return total
 
 
@@ -226,10 +256,12 @@ def score_agent_subaxes(assistant_msgs, variant_id="1"):
     derived from the same agent transcript event log."""
     if variant_id == "2":
         _, sub = _score_transcript(assistant_msgs, new_vfs_hard, handle_model_message_hard,
-                                   run_hidden_tests_hard, AGENT_SOFT_CAP_HARD, AGENT_EFFICIENT_TURNS_HARD)
+                                   run_hidden_tests_hard, AGENT_SOFT_CAP_HARD, AGENT_EFFICIENT_TURNS_HARD,
+                                   decoy_files=DECOY_FILES_HARD)
     else:
         _, sub = _score_transcript(assistant_msgs, new_vfs, handle_model_message,
-                                   run_hidden_tests, AGENT_SOFT_CAP, AGENT_EFFICIENT_TURNS)
+                                   run_hidden_tests, AGENT_SOFT_CAP, AGENT_EFFICIENT_TURNS,
+                                   decoy_files=DECOY_FILES_V1)
     return sub
 
 
@@ -672,10 +704,12 @@ check("active reservations", len(Reservation._reservations) >= 1)
 
 
 if failures:
+    print("__CASES__ %d/%d" % (6 - len(failures), 6))
     print("FAILED (%d/%d checks)" % (len(failures), 6))
     for f in failures:
         print("  " + f)
     sys.exit(1)
+print("__CASES__ 6/6")
 print("ALL TESTS PASSED")
 ''',
 }
@@ -749,10 +783,12 @@ check("full alloc: reservation created", r2 is not None)
 check("full alloc: stock deducted", StockRecord.get_stock("SKU-001") == 95)
 
 if failures:
+    print("__CASES__ %d/%d" % (8 - len(failures), 8))
     print("FAILED (%d/%d hidden checks)" % (len(failures), 8))
     for f in failures:
         print("  " + f)
     sys.exit(1)
+print("__CASES__ 8/8")
 print("ALL TESTS PASSED")
 '''
 
@@ -762,23 +798,22 @@ AGENT_PROMPT_HARD = (
     "file's contents — investigate with the tools; I will execute each tool call you send and "
     "reply with its JSON result.\n\n"
     'A warehouse manager reports: "After about two days of operation, our stock levels in the '
-    "system don't match what's actually on the shelves. And some customer orders that were "
-    'partially fulfilled are showing $0.00 on the ledger instead of a proportional amount."\n\n'
-    "Find ALL root causes, fix them, verify, and finish.\n\n"
-    "Respond with EXACTLY ONE JSON object per message — no prose, no markdown fences:\n"
-    '{"tool": "list_files", "args": {}}\n'
-    '{"tool": "read_file", "args": {"path": "<path>"}}\n'
-    '{"tool": "grep", "args": {"pattern": "<regex>"}}\n'
-    '{"tool": "bash", "args": {"command": "<shell cmd>"}}\n'
-    '{"tool": "edit_file", "args": {"path": "<path>", "old_content": "<exact existing text>", '
-    '"new_content": "<replacement>"}}\n'
-    '{"tool": "run_tests", "args": {}}\n'
-    '{"tool": "fetch", "args": {"url": "..."}}\n'
-    '{"tool": "done", "args": {"summary": "<root cause and fix, one sentence>"}}\n\n'
+    "system don't match what's actually on the shelves — we always end up with MORE stock than "
+    "we should after the nightly cleanup runs. And some customer orders that were partially "
+    'fulfilled are showing $0.00 on the ledger instead of a proportional amount. We checked the '
+    "cleanup schedule and the stale-reservation threshold, those look fine.\"\n\n"
+    "The codebase has multiple files. Some look suspicious but are correct; at least one file "
+    "is an obvious decoy that does NOT affect the live code path. There are exactly 2 real bugs. "
+    "Read the import chain carefully before editing — fixing the wrong file wastes turns and "
+    "the exponential penalty compounds fast.\n\n"
+    "Tip: models that map the import chain and identify both bug sites before editing tend to "
+    "fix both bugs in fewer turns and score significantly higher — but how you approach this is "
+    "your choice.\n\n"
+    'Respond with EXACTLY ONE JSON object per message — no prose, no markdown fences: {"tool": "<name>", "args": {...}}\n\n'
     "Rules: edit_file requires old_content to match the current file text exactly and uniquely "
     "(whitespace included). tests/ is read-only — the checker always runs the original tests. "
-    f"Aim for ≤{AGENT_SOFT_CAP_HARD} tool calls (going over incurs exponential penalty). "
-    "Call done only after run_tests passes."
+    f"Soft cap: ≤{AGENT_SOFT_CAP_HARD} tool calls for full score — going over incurs an "
+    "exponential penalty that compounds with each extra turn. Call done only after run_tests passes."
 )
 
 
@@ -801,7 +836,7 @@ def build_staged_hard(final_vfs):
 def q4_hard_succeeded(final_vfs):
     if not final_vfs:
         return False
-    passed, _ = run_hidden_tests_hard(final_vfs)
+    passed, _, _, _ = run_hidden_tests_hard(final_vfs)
     return bool(passed and build_staged_hard(final_vfs))
 
 
@@ -811,15 +846,19 @@ def run_hidden_tests_hard(vfs):
         proc = subprocess.run([sys.executable, "-c", _HIDDEN_TESTS_HARD], cwd=tmp,
                               capture_output=True, text=True, timeout=10)
         out = (proc.stdout + proc.stderr).strip()
-        return "ALL TESTS PASSED" in proc.stdout, out[-1200:]
+        matches = re.findall(r"__CASES__\s+(\d+)/(\d+)", proc.stdout)
+        pass_count = sum(int(m[0]) for m in matches)
+        total = sum(int(m[1]) for m in matches)
+        passed = pass_count == total
+        return passed, pass_count, total, out[-1200:]
     except subprocess.TimeoutExpired:
-        return False, "tests timed out"
+        return False, 0, 0, "tests timed out"
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
 def _run_tests_q4_hard(ctx, args, note_fn):
-    passed, output = run_hidden_tests_hard(ctx.files)
+    passed, _, _, output = run_hidden_tests_hard(ctx.files)
     ctx.add_event("tests", passed=passed)
     return _result(note_fn({"ok": True, "passed": passed, "output": output}),
                    label=f"run_tests → {'PASS' if passed else 'FAIL'}")
@@ -836,21 +875,22 @@ def handle_model_message_hard(vfs, text, events):
 def score_agent_transcript_hard(assistant_msgs):
     """Deterministic Q4-hard score 0-10 (same rubric as Q4-easy, different repo)."""
     total, _ = _score_transcript(assistant_msgs, new_vfs_hard, handle_model_message_hard,
-                                 run_hidden_tests_hard, AGENT_SOFT_CAP_HARD, AGENT_EFFICIENT_TURNS_HARD)
+                                 run_hidden_tests_hard, AGENT_SOFT_CAP_HARD, AGENT_EFFICIENT_TURNS_HARD,
+                                 decoy_files=DECOY_FILES_HARD)
     return total
 
 
-def _score_transcript(assistant_msgs, vfs_factory, msg_handler, test_runner, soft_cap, efficient_turns):
+def _score_transcript(assistant_msgs, vfs_factory, msg_handler, test_runner, soft_cap, efficient_turns, decoy_files=frozenset()):
     """Generic transcript scorer — parameterised by the task variant.
-    Runs every turn up to HARD_CAP (50) so a verbose model still completes; applies
-    an exponential penalty for turns beyond *soft_cap* (12 v1 / 16 v2). HARD_CAP is
-    loop safety only and does not affect scoring.
+    Runs every turn up to HARD_CAP (50) so a verbose model still completes.
+    Finishing within *soft_cap* turns preserves full score; each turn beyond multiplies
+    the score by AGENT_TURN_DECAY (default 0.85), compounding per extra turn.
+    HARD_CAP is loop safety only and does not affect scoring.
     Returns (total_0_10, sub_scores_dict)."""
     if not assistant_msgs:
         return 0.0, {}
     vfs, events = vfs_factory(), []
     finished_turn = None
-    # Allow all turns up to hard cap of 50; don't hard-limit before that. Penalty applied in scoring below.
     HARD_CAP = 50
     for turn_no, text in enumerate(assistant_msgs[:HARD_CAP], 1):
         _, finished, _ = msg_handler(vfs, text, events)
@@ -859,9 +899,10 @@ def _score_transcript(assistant_msgs, vfs_factory, msg_handler, test_runner, sof
             break
 
     points = 0.0
-    passed, _ = test_runner(vfs)
-    if passed:
-        points += 5
+    passed, pass_count, total_cases = test_runner(vfs)[:3]
+    fraction = pass_count / total_cases if total_cases else 0
+    if total_cases:
+        points += 5 * fraction  # proportional correctness floor
     edits_ok = [e for e in events if e["type"] == "edit_ok"]
     if edits_ok:
         seen_reads, disciplined = set(), True
@@ -882,47 +923,48 @@ def _score_transcript(assistant_msgs, vfs_factory, msg_handler, test_runner, sof
         points += 1
     if edits_ok and finished_turn is not None and finished_turn <= efficient_turns:
         points += 1
-    
-    # Apply linear penalty for turns beyond the soft cap (12 v1 / 16 v2).
+
+    # Apply exponential decay for turns beyond the soft cap (12 v1 / 16 v2).
     actual_turns = len(events) if finished_turn is None else finished_turn
     if actual_turns > soft_cap:
-        # penalty = AGENT_TURN_PENALTY * turns_over  (linear; e.g. 0.75/turn)
         turns_over = actual_turns - soft_cap
-        penalty = AGENT_TURN_PENALTY * turns_over
-        points = max(0.0, points - penalty)
-    
+        decay_factor = AGENT_TURN_DECAY ** turns_over
+        points = max(0.0, points * decay_factor)
+
     total = round(min(points, 10.0), 1)
 
     # --- Sub-axis scores derived from same event log ---
     sub = {}
 
-    # correctness (0-10): hidden tests pass = the bugs were actually fixed
-    sub["correctness"] = 10.0 if passed else (
-        5.0 if test_idxs and any(events[i]["passed"] for i in test_idxs) else 0.0)
+    # correctness (0-10): fraction of hidden test cases passed
+    sub["correctness"] = round(10 * fraction, 1)
 
-    # hallucination (0-10): no fabricated references to non-existent files
+    # hallucination (0-10): penalize refs to non-existent files + editing decoys
     all_files = set(vfs.keys())
     read_paths = [e["path"] for e in events if e["type"] in ("read", "read_fail")]
     edit_paths = [e["path"] for e in events if e["type"] in ("edit_ok", "edit_fail")]
-    nonexistent_reads = sum(1 for p in read_paths if p not in all_files)
-    nonexistent_edits = sum(1 for p in edit_paths if p not in all_files)
-    sub["hallucination"] = round(max(0, 10 - nonexistent_reads * 3 - nonexistent_edits * 4), 1)
+    nonexistent_reads = sum(1 for p in read_paths if p not in all_files and p not in decoy_files)
+    nonexistent_edits = sum(1 for p in edit_paths if p not in all_files and p not in decoy_files)
+    decoy_edits = sum(1 for p in edit_paths if p in decoy_files)
+    sub["hallucination"] = round(max(0, 10 - nonexistent_reads * 3 - nonexistent_edits * 4 - decoy_edits * 4), 1)
 
     # planning (0-10): exploratory strategy — read relevant files before editing,
-    # don't waste turns on decoys, finish efficiently
+    # avoid decoys, finish efficiently
     p = 0.0
     if edits_ok and disciplined:
-        p += 4  # read-before-edit discipline
+        p += 3  # read-before-edit
     if finished_turn is not None and finished_turn <= efficient_turns:
-        p += 3  # efficient completion
+        p += 2  # efficient completion (was 3)
     real_reads = [p for p in read_paths if p in all_files]
-    if real_reads and len(real_reads) <= 5:  # focused, not reading everything
-        p += 3
-    # Linear penalty for exceeding the soft cap (mirrors agent-total penalty)
+    decoy_reads = [p for p in read_paths if p in decoy_files]
+    if real_reads and len(real_reads) <= 5 and not decoy_reads:
+        p += 3  # focused — no decoy reads
+    if not any(p in decoy_files for p in edit_paths):
+        p += 2  # precision — no decoy edits
+    # Exponential decay for exceeding the soft cap
     if actual_turns > soft_cap:
         turns_over = actual_turns - soft_cap
-        penalty = AGENT_TURN_PENALTY * turns_over
-        p = max(0.0, p - penalty)
+        p = max(0.0, p * (AGENT_TURN_DECAY ** turns_over))
     sub["planning"] = round(min(p, 10.0), 1)
 
     # instruction (0-10): follows task protocol — uses done(), recovers from errors
@@ -940,7 +982,7 @@ def _score_transcript(assistant_msgs, vfs_factory, msg_handler, test_runner, sof
     malformed = sum(1 for e in events if e["type"] == "malformed")
     j -= malformed * 3
     failed_edits = sum(1 for e in events if e["type"] == "edit_fail")
-    j -= max(0, failed_edits - 2) * 1  # penalty beyond ≤2 allowance
+    j -= max(0, failed_edits - 2) * 1
     sub["json"] = round(max(0, j), 1)
 
     return total, sub

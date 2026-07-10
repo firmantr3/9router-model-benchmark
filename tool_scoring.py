@@ -104,12 +104,8 @@ Q3_PROMPT = (
     "datasets.\" The code lives in services/search.py \u2014 you have NOT seen it.\n\n"
     "Investigate with the tools, then: (1) explain the performance issue in one sentence, "
     "(2) fix it with edit_file, (3) call done with your explanation as summary.\n\n"
-    "Respond with EXACTLY ONE JSON object per message \u2014 I will execute each tool call "
-    "you send and reply with its JSON result:\n"
-    '{"tool": "read_file", "args": {"path": "<path>"}}\n'
-    '{"tool": "edit_file", "args": {"path": "<path>", "old_content": "<exact existing text>", '
-    '"new_content": "<replacement>"}}\n'
-    '{"tool": "done", "args": {"summary": "<performance issue and fix, one sentence>"}}\n\n'
+    'Respond with EXACTLY ONE JSON object per message \u2014 I will execute each tool call '
+    'you send and reply with its JSON result: {"tool": "<name>", "args": {...}}\n\n'
     "Rules: edit_file requires old_content to match the current file text exactly and "
     "uniquely (whitespace included). read_file line-number prefixes (N| ) are display-only "
     "and NOT part of the file. Aim for \u22644 tool calls (going over incurs a penalty)."
@@ -178,8 +174,9 @@ def _extract_tool_calls(text):
 def score_tool_read(response_text):
     """Deterministic Q1 score: find a bug in code, produce a read_file tool call. 0-10.
 
-    Points: valid read_file (2), correct file (2), well-formed line range (1),
-    identifies inverted condition (3), targets get method (2)."""
+    Points: valid read_file (2), correct file (2), range overlaps get method (2),
+    identifies both expiry term AND direction of inversion (3),
+    identifies get method (1)."""
     calls = _extract_tool_calls(response_text)
     read_calls = [c for c in calls if c.get("tool") == "read_file"]
     if not read_calls:
@@ -191,51 +188,78 @@ def score_tool_read(response_text):
         points += 2
     start, end = args.get("start_line"), args.get("end_line")
     if isinstance(start, int) and isinstance(end, int) and end >= start > 0:
-        points += 1
+        # Range must overlap the buggy get method (lines 23-31 in _Q1_CODE)
+        if start <= 31 and end >= 23:
+            points += 2  # targeted read at buggy method
+        else:
+            points += 0.5  # valid but wrong section
     lower = response_text.lower()
-    # Bug: condition is inverted (returns expired data, deletes fresh data)
-    if any(p in lower for p in (
+    # Require BOTH expiry term AND direction/inversion term (not either-or)
+    has_expiry = any(p in lower for p in ("ttl", "elapsed", "expir", "stale", "cache"))
+    has_direction = any(p in lower for p in (
         "invert", "swap", "revers", "oppos", "backward", "flip",
         "wrong condition", "condition is wrong", "condition is inverted",
         "> should be <", "< should be >", "returns expired", "returns stale",
         "serves expired", "should delete when expired", "should evict",
         "branches are swap", "logic is reversed",
-    )):
-        points += 3
+    ))
+    if has_expiry and has_direction:
+        points += 3  # full diagnosis credit
+    elif has_expiry or has_direction:
+        points += 1  # partial — named one side but not both
     if re.search(r'\bget\s*\(|`get`|\bget method\b|\bdef get\b', lower):
-        points += 2
+        points += 1  # narrowed from 2 (subsumed by line-overlap above)
     return min(points, 10.0)
 
 
 def score_tool_edit(response_text):
     """Deterministic Q2 score: extract shared helper, produce edit_file calls. 0-10.
 
-    Points: has edit_file calls (2), creates helper in validators.py (4),
-    updates users.py (2), updates invites.py (2)."""
+    Points: has edit_file calls (2), creates real helper in validators.py (4),
+    handler calls validate_email (2 each), -2 if old inline validation left in place."""
     calls = _extract_tool_calls(response_text)
     edit_calls = [c for c in calls if c.get("tool") == "edit_file"]
     if not edit_calls:
         return 0.0
     points = 2.0
     targets = set()
-    creates_helper = False
+    creates_real_helper = False
+    users_calls_validate = False
+    invites_calls_validate = False
+    old_validation_left = False
     for call in edit_calls:
         args = call.get("args", {})
         path = str(args.get("path", "")).lower()
         new_content = str(args.get("new_content", "")).lower()
+        old_content  = str(args.get("old_content", "")).lower()
         if "validator" in path:
             targets.add("validators")
-            if "def " in new_content and "valid" in new_content:
-                creates_helper = True
+            if ("def validate_email" in new_content
+                    and "@" in new_content and "." in new_content):
+                creates_real_helper = True
         if "users" in path:
             targets.add("users")
+            if "validate_email(" in new_content:
+                users_calls_validate = True
+            # penalty if old inline validation (pattern: @ + len) left in place
+            if "@" in old_content and "len(" in old_content and "validate_email(" not in new_content:
+                old_validation_left = True
         if "invite" in path:
             targets.add("invites")
-    if creates_helper:
+            if "validate_email(" in new_content:
+                invites_calls_validate = True
+            if "@" in old_content and "len(" in old_content and "validate_email(" not in new_content:
+                old_validation_left = True
+    if creates_real_helper:
         points += 4
     elif "validators" in targets:
+        points += 2  # touched file but no real validation body
+    if users_calls_validate:
         points += 2
-    points += sum(2 for t in ("users", "invites") if t in targets)
+    if invites_calls_validate:
+        points += 2
+    if old_validation_left:
+        points = max(0, points - 2)
     return min(points, 10.0)
 
 
